@@ -22,6 +22,8 @@ DATA_DIR = os.environ.get("DATA_DIR", ".")
 FICHIER_TRADES = os.path.join(DATA_DIR, "trades.json")
 FICHIER_REGLES = os.path.join(DATA_DIR, "regles.json")
 FICHIER_ALERTES = os.path.join(DATA_DIR, "alertes_prix.json")
+FICHIER_SIGNAUX = os.path.join(DATA_DIR, "signaux.json")
+FICHIER_HISTORIQUE = os.path.join(DATA_DIR, "historique_prix.json")
 
 # Taille d'un contrat standard (1 lot) sur MT5 chez la plupart des courtiers.
 # Vérifie chez le tien : MT5 > clic droit sur le symbole > Spécification.
@@ -62,6 +64,8 @@ def sauver(fichier, donnees):
 trades = charger(FICHIER_TRADES, [])
 regles = charger(FICHIER_REGLES, {})
 alertes_prix = charger(FICHIER_ALERTES, [])
+signaux = charger(FICHIER_SIGNAUX, {})
+historique_prix = charger(FICHIER_HISTORIQUE, {"XAUUSD": [], "EURUSD": []})
 
 
 # =====================================================================
@@ -389,7 +393,41 @@ def get_prix(paires):
         if "EURUSD" not in resultat_eur:
             raise ErreurPrix("cours EURUSD indisponible")
         donnees.update(resultat_eur)
+    for paire, valeur in donnees.items():
+        if not math.isfinite(valeur) or not prix_valides(paire, valeur):
+            raise ErreurPrix(f"cours {paire} incohérent")
     return donnees
+
+
+def ajouter_releve(historique, paire, valeur, instant):
+    """Garde au plus deux heures de relevés et ignore les valeurs aberrantes évidentes."""
+    points = historique.setdefault(paire, [])
+    if points and instant - points[-1][0] < 55:
+        return False
+    if points and instant - points[-1][0] < 180:
+        saut = abs(valeur / points[-1][1] - 1)
+        if saut > (0.02 if paire == "EURUSD" else 0.05):
+            return False
+    points.append([instant, valeur])
+    historique[paire] = [p for p in points if instant - p[0] <= 7200][-120:]
+    return True
+
+
+def detecter_configuration(points, instant):
+    """Repère un dépassement confirmé du range des 30 relevés précédents."""
+    recents = [p for p in points if instant - p[0] <= 7200][-32:]
+    if len(recents) < 32 or any(b[0] - a[0] > 300 for a, b in zip(recents, recents[1:])):
+        return None
+    base = [p[1] for p in recents[:-2]]
+    precedent, actuel = recents[-2][1], recents[-1][1]
+    moyenne_10 = sum(p[1] for p in recents[-10:]) / 10
+    moyenne_30 = sum(p[1] for p in recents[-30:]) / 30
+    haut, bas = max(base), min(base)
+    if precedent > haut and actuel > haut and moyenne_10 > moyenne_30:
+        return {"sens": "hausse", "niveau": haut, "prix": actuel}
+    if precedent < bas and actuel < bas and moyenne_10 < moyenne_30:
+        return {"sens": "baisse", "niveau": bas, "prix": actuel}
+    return None
 
 
 ERREURS_PRIX = (requests.RequestException, ErreurPrix, ValueError, KeyError)
@@ -398,8 +436,8 @@ ERREURS_PRIX = (requests.RequestException, ErreurPrix, ValueError, KeyError)
 def intervalle_min(nb_paires):
     """Secondes minimales entre deux relevés de prix. Avec Twelve Data, on reste sous ~700 crédits par jour."""
     if CLE_TWELVE:
-        return max(60, math.ceil(nb_paires * 86400 / 700))
-    return 30
+        return max(60, math.ceil(86400 / 700))  # seul EURUSD utilise Twelve Data
+    return 60 if signaux else 30
 
 
 def sens_alerte(niveau, prix_actuel):
@@ -1077,6 +1115,181 @@ async def alerte_supprimer(interaction: discord.Interaction, numero: int = None)
 tree.add_command(alerte_groupe)
 
 
+# ---------- Tableau de bord privé ----------
+
+def nombre_decimal(texte):
+    return float(str(texte).strip().replace(",", "."))
+
+
+def paire_saisie(texte):
+    paire = str(texte).strip().upper().replace("/", "")
+    if paire not in CONTRATS:
+        raise ValueError("Choisis XAUUSD ou EURUSD.")
+    return paire
+
+
+def texte_tableau(user_id):
+    mes_trades = [t for t in trades if t["user_id"] == user_id]
+    ouverts = sum(t["statut"] == "ouvert" for t in mes_trades)
+    mes_alertes = sum(a["user_id"] == user_id for a in alertes_prix)
+    clos = [t for t in mes_trades if t["statut"] == "clos"]
+    statistiques = calculer_stats(clos)
+    regle = regle_de(user_id)
+    actif = str(user_id) in signaux
+    lignes = ["📊 **Mon tableau de bord**"]
+    if regle.get("capital"):
+        lignes.append(f"Capital déclaré : {regle['capital']:,.2f} €")
+    lignes.append(f"Trades ouverts : **{ouverts}** · Alertes : **{mes_alertes}**")
+    lignes.append(f"Journal : **{len(clos)}** trades clos" + (f" · résultat **{statistiques['total_r']:+.2f} R**" if statistiques else ""))
+    lignes.append(f"Configurations à regarder : **{'activées' if actif else 'désactivées'}**")
+    lignes.append("Appuie sur un bouton ci-dessous. Les réponses restent privées.")
+    return "\n".join(lignes)
+
+
+class AlerteModal(discord.ui.Modal, title="Créer une alerte de prix"):
+    paire = discord.ui.TextInput(label="Paire", placeholder="XAUUSD ou EURUSD", max_length=10)
+    niveau = discord.ui.TextInput(label="Prix à surveiller", placeholder="Ex. 3700 ou 1,1750", max_length=20)
+    note = discord.ui.TextInput(label="Note facultative", required=False, max_length=150)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            paire = paire_saisie(self.paire.value)
+            niveau = nombre_decimal(self.niveau.value)
+            if not math.isfinite(niveau) or not prix_valides(paire, niveau):
+                raise ValueError("Vérifie le prix saisi.")
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        if sum(a["user_id"] == interaction.user.id for a in alertes_prix) >= MAX_ALERTES:
+            await interaction.response.send_message("Tu as déjà 20 alertes. Supprime-en avec `/alerte supprimer`.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            actuel = (await asyncio.to_thread(get_prix, [paire]))[paire]
+        except ERREURS_PRIX:
+            await interaction.followup.send("Cours indisponible pour le moment. Réessaie plus tard.", ephemeral=True)
+            return
+        sens = sens_alerte(niveau, actuel)
+        if sens is None:
+            await interaction.followup.send("Le cours est déjà à ce niveau.", ephemeral=True)
+            return
+        alerte = creer_alerte(alertes_prix, interaction.user.id, interaction.channel_id, paire, niveau, sens, self.note.value)
+        sauver(FICHIER_ALERTES, alertes_prix)
+        c = chiffres_paire(paire)
+        await interaction.followup.send(
+            f"🔔 Alerte n°{alerte['id']} créée : {paire} {sens} de {niveau:.{c}f}. "
+            "Tu recevras un message privé si le niveau est observé.", ephemeral=True)
+
+
+class PlanModal(discord.ui.Modal, title="Préparer un trade"):
+    paire = discord.ui.TextInput(label="Paire", placeholder="XAUUSD ou EURUSD", max_length=10)
+    entree = discord.ui.TextInput(label="Entrée envisagée", max_length=20)
+    stop = discord.ui.TextInput(label="Stop loss", max_length=20)
+    objectif = discord.ui.TextInput(label="Objectif facultatif", required=False, max_length=20)
+    raison = discord.ui.TextInput(label="Pourquoi ce trade ?", required=False, max_length=150)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            paire = paire_saisie(self.paire.value)
+            entree, stop = nombre_decimal(self.entree.value), nombre_decimal(self.stop.value)
+            objectif = nombre_decimal(self.objectif.value) if (self.objectif.value or "").strip() else None
+            valeurs = [entree, stop] + ([objectif] if objectif is not None else [])
+            if not all(math.isfinite(v) for v in valeurs) or not prix_valides(paire, *valeurs):
+                raise ValueError("Vérifie les prix saisis.")
+            sens = valider_niveaux(entree, stop, objectif)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        c = chiffres_paire(paire)
+        lignes = [f"📝 **Plan {paire} {sens}**", f"Entrée {entree:.{c}f} · Stop {stop:.{c}f}"]
+        if objectif is not None:
+            ratio = ratio_risque_gain(entree, stop, objectif)
+            lignes.append(f"Objectif {objectif:.{c}f} · Ratio risque/gain 1:{ratio['ratio']:.2f} (hors frais)")
+        regle = regle_de(interaction.user.id)
+        if regle.get("capital") and regle.get("risque_max_pct"):
+            montant = regle["capital"] * regle["risque_max_pct"] / 100
+            lignes.append(f"Risque maximal selon tes règles : {montant:,.2f} €")
+        if (self.raison.value or "").strip():
+            lignes.append(f"Raison : {discord.utils.escape_markdown(self.raison.value.strip())}")
+        lignes.append("Vérifie le spread et les niveaux dans MT5. Ce plan n'ouvre pas de position et n'est pas ajouté au journal.")
+        await interaction.response.send_message("\n".join(lignes), ephemeral=True)
+
+
+class TableauView(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=1800)
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Ouvre ton propre tableau avec `/tableau`.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Préparer un trade", style=discord.ButtonStyle.primary, row=0)
+    async def plan(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(PlanModal())
+
+    @discord.ui.button(label="Créer une alerte", style=discord.ButtonStyle.primary, row=0)
+    async def creer_alerte_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(AlerteModal())
+
+    @discord.ui.button(label="Mes alertes", row=1)
+    async def mes_alertes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        mes = [a for a in alertes_prix if a["user_id"] == self.user_id]
+        lignes = ["🔔 **Alertes actives**"]
+        for a in mes:
+            c = chiffres_paire(a["paire"])
+            lignes.append(f"n°{a['id']} · {a['paire']} {a['sens']} de {a['niveau']:.{c}f}")
+        await interaction.response.send_message("\n".join(lignes) if mes else "Aucune alerte active.", ephemeral=True)
+
+    @discord.ui.button(label="Mon journal", row=1)
+    async def journal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        mes = [t for t in trades if t["user_id"] == self.user_id]
+        ouverts = [t for t in mes if t["statut"] == "ouvert"]
+        clos = [t for t in mes if t["statut"] == "clos"][-5:]
+        lignes = ["📒 **Journal**", f"{len(ouverts)} ouverts · {len(mes) - len(ouverts)} clos"]
+        for t in ouverts + clos:
+            lignes.append(f"n°{t['id']} · {t['paire']} {t['sens']} · {t['statut']}" + (f" · {t['r']:+.2f} R" if t['r'] is not None else ""))
+        lignes.append("Pour ajouter ou clôturer un trade : `/trade ajouter` ou `/trade cloturer`.")
+        await interaction.response.send_message("\n".join(lignes)[:1900], ephemeral=True)
+
+    @discord.ui.button(label="Statistiques", row=1)
+    async def statistiques(self, interaction: discord.Interaction, button: discord.ui.Button):
+        clos = [t for t in trades if t["user_id"] == self.user_id and t["statut"] == "clos"]
+        stats = calculer_stats(clos)
+        await interaction.response.send_message(texte_stats("tout ton journal", stats, par_source(clos))[:1900] if stats else "Pas encore de trades clôturés.", ephemeral=True)
+
+    @discord.ui.button(label="Cours", row=2)
+    async def cours(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            prix = await asyncio.to_thread(get_prix, ["XAUUSD", "EURUSD"])
+        except ERREURS_PRIX:
+            await interaction.followup.send("Cours indisponibles pour le moment.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"XAUUSD : {prix['XAUUSD']:.2f} · EURUSD : {prix['EURUSD']:.5f}\n{libelle_source()}", ephemeral=True)
+
+    @discord.ui.button(label="Signaux : activer / pause", style=discord.ButtonStyle.success, row=2)
+    async def basculer_signaux(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cle = str(self.user_id)
+        if cle in signaux:
+            del signaux[cle]
+            message = "🔕 Surveillance des configurations mise en pause."
+        else:
+            signaux[cle] = {"dernier": {}}
+            message = "🔎 Surveillance activée pour XAUUSD et EURUSD. Il faut 32 relevés continus (environ 30 à 70 minutes) avant le premier signal. Garde tes messages privés ouverts."
+        sauver(FICHIER_SIGNAUX, signaux)
+        await interaction.response.edit_message(content=texte_tableau(self.user_id), view=self)
+        await interaction.followup.send(message, ephemeral=True)
+
+
+@tree.command(name="tableau", description="Ouvre ton tableau de bord privé avec boutons")
+async def tableau(interaction: discord.Interaction):
+    await interaction.response.send_message(texte_tableau(interaction.user.id), view=TableauView(interaction.user.id), ephemeral=True)
+
+
 # ---------- /export ----------
 
 @tree.command(name="export", description="Télécharge ton journal en fichier CSV (ouvrable dans Excel)")
@@ -1101,6 +1314,7 @@ async def export(interaction: discord.Interaction):
 async def aide(interaction: discord.Interaction):
     texte = (
         "📖 **Commandes du bot**\n"
+        "**/tableau** : interface privée avec boutons et formulaires (recommandé)\n"
         "**/lot** : lot à saisir pour risquer un montant, avec marge et ratio risque/gain\n"
         "**/marge** : marge nécessaire pour un lot, et lot maximum selon ta marge libre\n"
         "**/regles** : capital, risque max par trade, perte max par jour\n"
@@ -1111,7 +1325,8 @@ async def aide(interaction: discord.Interaction):
         "**/sessions** : sessions de marché ouvertes (heure de Paris)\n"
         "**/prix** : prix actuel de l'or et de l'EURUSD\n"
         "**/alerte ajouter**, **/alerte liste**, **/alerte supprimer** : alertes quand un prix est atteint\n"
-        "Le bot te prévient aussi quand le stop ou l'objectif d'un de tes trades ouverts est atteint.\n"
+        "Le bot te prévient aussi quand le stop ou l'objectif d'un de tes trades ouverts est atteint. "
+        "Dans `/tableau`, tu peux activer les configurations de marché à examiner.\n"
         "**/export** : ton journal en CSV\n\n" + AVERTISSEMENT
     )
     await interaction.response.send_message(texte, ephemeral=True)
@@ -1143,15 +1358,49 @@ async def surveiller_prix():
     """Relève le prix de temps en temps (seulement si utile et marché ouvert) et prévient quand un niveau est atteint."""
     global dernier_releve
     paires = {a["paire"] for a in alertes_prix} | {t["paire"] for t in trades if t["statut"] == "ouvert"}
+    if signaux:
+        paires.update(("XAUUSD", "EURUSD"))
     if not paires or not forex_ouvert(maintenant()):
         return
     if time.monotonic() - dernier_releve < intervalle_min(len(paires)):
         return
     dernier_releve = time.monotonic()
-    try:
-        prix = await asyncio.to_thread(get_prix, sorted(paires))
-    except ERREURS_PRIX:
+    prix = {}
+    for paire in sorted(paires):
+        try:
+            prix.update(await asyncio.to_thread(get_prix, [paire]))
+        except ERREURS_PRIX:
+            continue
+    if not prix:
         return
+
+    if signaux:
+        instant = int(time.time())
+        nouveaux = False
+        for paire, valeur in prix.items():
+            nouveaux |= ajouter_releve(historique_prix, paire, valeur, instant)
+        if nouveaux:
+            sauver(FICHIER_HISTORIQUE, historique_prix)
+        for paire in prix:
+            configuration = detecter_configuration(historique_prix.get(paire, []), instant)
+            if not configuration:
+                continue
+            c = chiffres_paire(paire)
+            sens = configuration["sens"]
+            texte = (f"🔎 **{paire} : configuration {sens} à examiner**\n"
+                     f"Le cours {configuration['prix']:.{c}f} a franchi pendant deux relevés le "
+                     f"{'plus haut' if sens == 'hausse' else 'plus bas'} des 30 relevés précédents "
+                     f"({configuration['niveau']:.{c}f}). La moyenne des 10 derniers relevés va dans le même sens "
+                     "que celle des 30 derniers.\n"
+                     "Regarde le graphique M15 dans MT5 : tendance, niveau, spread, annonce économique et place possible "
+                     "du stop. C'est une observation, pas un ordre d'achat ou de vente. " + libelle_source(paire))
+            for user_id, parametres in list(signaux.items()):
+                cle = f"{paire}:{sens}"
+                if instant - parametres.get("dernier", {}).get(cle, 0) < 7200:
+                    continue
+                if await prevenir(int(user_id), None, texte):
+                    parametres.setdefault("dernier", {})[cle] = instant
+                    sauver(FICHIER_SIGNAUX, signaux)
 
     declenchees = [(a, prix[a["paire"]]) for a in alertes_prix if a["paire"] in prix and alerte_atteinte(a, prix[a["paire"]])]
     envoyees = []
