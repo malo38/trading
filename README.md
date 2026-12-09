@@ -1,35 +1,19 @@
-# Bot Discord trading : XAUUSD et EURUSD
+# Bot météo Polymarket — simulation uniquement
 
-## Mettre à jour le bot
+Ce service Railway surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Pékin et Buenos Aires. Il lit les prix Polymarket et les prévisions météo, puis envoie en message privé Discord au propriétaire de l'application une proposition fictive avec les boutons **Simuler** et **Passer**. Seul un clic sur Simuler enregistre une position. Après la résolution officielle, il annonce le gain ou la perte simulés et le cumul. Aucun ordre réel n'est placé.
 
-1. Dans ton dépôt GitHub, ouvre le dossier `trading` utilisé par Railway.
-2. Remplace son `bot.py` par le `bot.py` de ce dossier.
-3. Remplace aussi `requirements.txt` par celui de ce dossier.
-4. Attends que Railway termine le nouveau déploiement et vérifie ses logs : `Connecté en tant que ...` doit apparaître.
-5. Dans Discord, essaie `/aide`, puis `/prix`.
+## Déploiement
 
-Ne mets jamais ton token Discord dans GitHub. La variable `DISCORD_TOKEN` doit rester dans les variables Railway.
+- Source : `discord_app.py` et `weather_scan.py`.
+- Commande Railway : `python discord_app.py`.
+- Jeton Discord : variable Railway `DISCORD_TOKEN` (ne jamais le mettre dans GitHub).
+- Stockage persistant : volume monté sur `/data` et variable `DATA_DIR=/data`.
+- Par défaut, les alertes arrivent en message privé au propriétaire de l'application Discord. Pour un salon précis, définir aussi `DISCORD_CHANNEL_ID` et `DISCORD_OWNER_USER_ID`.
 
-## Alertes
+Le bot scanne au démarrage puis toutes les 30 minutes. Il propose au plus trois alertes par date et une par capitale. La mise fictive est de 2 $. Le prix et la météo sont revérifiés au clic. Les positions et alertes sont enregistrées dans le volume. Les anciennes commandes de trading XAUUSD/EURUSD sont retirées au démarrage.
 
-- `/alerte ajouter` : choisis XAUUSD ou EURUSD, puis saisis le prix à surveiller. Tu peux ajouter une note.
-- `/alerte liste` : vois tes alertes encore actives.
-- `/alerte supprimer` : retire une alerte par son numéro, ou toutes si tu laisses le numéro vide.
+## Modèle et limites
 
-Le bot choisit automatiquement « au-dessus » ou « en-dessous » selon le cours actuel. Une alerte est envoyée une fois, par message privé ; si tes messages privés sont fermés, elle est envoyée dans le salon où tu l'as créée. Le bot doit rester allumé sur Railway pour surveiller les prix.
+La règle expérimentale examine « No » quand « Yes » coûte entre 75 et 95 %, que le pic prévu est dans 1 à 12 heures et que l'écart estimé dépasse une réserve de frais et une marge de 5 points. Les données viennent de Gamma, CLOB, Aviation Weather Center et Open-Meteo Ensemble. Le résultat vient de l'API officielle de résolution de Polymarket. La stratégie et les prévisions ne sont pas encore calibrées ; aucun rendement n'est garanti. Seuls les marchés avec station de résolution clairement vérifiable sont analysés.
 
-## Tableau de bord et configurations
-
-La commande `/tableau` ouvre un message privé à boutons, même si elle est lancée dans un salon. Elle permet de consulter le journal, les statistiques et les cours, de préparer un trade dans un formulaire, de créer une alerte et d'activer ou suspendre la surveillance des configurations. Le formulaire « Préparer un trade » montre les niveaux et le ratio risque/gain ; il n'ouvre aucune position et n'ajoute rien au journal.
-
-Quand la surveillance est activée, le bot relève les prix tant que le marché est ouvert. Après 32 relevés continus, il signale un franchissement confirmé pendant deux relevés du plus haut ou du plus bas des 30 relevés précédents, si la moyenne des 10 derniers relevés va dans le même sens que celle des 30 derniers. Il envoie au plus un message par paire et par sens toutes les deux heures. Ce sont des observations pour regarder le graphique M15 et vérifier les niveaux dans MT5, pas des ordres ni une stratégie dont la rentabilité a été démontrée.
-
-La surveillance utilise les mêmes sources de prix indicatifs que les alertes. Elle manque les mouvements qui se produisent entre deux relevés. Elle demande des messages privés Discord ouverts. Les relevés et préférences sont sauvegardés dans des fichiers JSON : un volume Railway est nécessaire pour les conserver après un redéploiement.
-
-## Sources et limites
-
-XAUUSD utilise [Gold API](https://gold-api.com/faqs), un cours spot gratuit sans clé. EURUSD utilise par défaut `EURUSDT` de Binance, qui est **une approximation** du cours EUR/USD. Pour un cours EUR/USD plus adapté, crée une clé gratuite Twelve Data et ajoute-la dans Railway sous `TWELVEDATA_KEY`. La clé gratuite Twelve Data ne donne pas accès au cours de l'or ; le bot conserve Gold API pour XAUUSD.
-
-Les prix sont relevés à intervalles, pas en continu. Un mouvement bref peut donc passer inaperçu. Les alertes servent de repère : vérifie toujours le cours bid/ask et l'exécution dans MT5. Aucun ordre n'est passé automatiquement.
-
-Les alertes et le journal sont stockés dans des fichiers JSON. Sans volume persistant Railway, ils peuvent disparaître après un redéploiement. Si tu as un volume monté sur `/data`, ajoute `DATA_DIR=/data` dans les variables Railway.
+Un scan manuel : `python weather_scan.py --cities paris london`. Le bot doit rester actif sur Railway pour continuer à envoyer les notifications lorsque l'ordinateur est éteint. Le compte Railway est actuellement en période d'essai : vérifier son solde pour maintenir le service actif au-delà de l'essai.
