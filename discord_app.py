@@ -138,7 +138,7 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     brier = (sum((float(a["row"]["p_no_raw"]) - float(a["resolved_no"])) ** 2
                  for a in unique.values()) / len(unique)) if unique else None
     score = f"{brier:.3f}" if brier is not None else "en attente de données"
-    return (
+    summary = (
         "📊 **Bilan météo · simulations uniquement**\n"
         f"Positions réglées : **{len(settled)}** · en cours : **{open_count}**\n"
         f"Gain/perte fictif : **{pnl:+.2f} $**\n"
@@ -146,6 +146,14 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
         "(plus bas = mieux).\n"
         "Un petit échantillon ne prouve pas une stratégie rentable."
     )
+    recent = sorted(settled, key=lambda p: p.get("settled_checked_at", ""), reverse=True)[:5]
+    if recent:
+        summary += "\n\n**Derniers résultats**"
+        for position in recent:
+            summary += (f"\n{'✅' if position.get('no_won') else '❌'} "
+                        f"{city_name(position['city'])} · {position['date']} · "
+                        f"{float(position['paper_pnl_usd']):+.2f} $")
+    return summary
 
 
 def format_positions(positions: list[dict]) -> str:
@@ -154,7 +162,7 @@ def format_positions(positions: list[dict]) -> str:
         key=lambda p: p.get("accepted_at", ""), reverse=True,
     )
     if not pending:
-        return "📭 **Aucune simulation en cours.** Les positions terminées sont dans **/bilan**."
+        return "📭 **Aucune simulation en cours.** Les résultats sont dans le salon bilan."
     total_stake = sum(float(p["stake_usd"]) for p in pending)
     lines = [f"📋 **{len(pending)} simulation(s) en cours** · mises fictives : **{total_stake:.2f} $**"]
     for position in pending[:5]:
@@ -205,11 +213,14 @@ class DecisionView(discord.ui.View):
 
 class PaperDiscordBot(discord.Client):
     def __init__(self, channel_id: int | None, owner_id: int | None, cities: list[str], sigma: float,
-                 data_dir: Path, status_channel_id: int | None = None):
+                 data_dir: Path, status_channel_id: int | None = None,
+                 positions_channel_id: int | None = None, bilan_channel_id: int | None = None):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
         self.channel_id = channel_id
         self.status_channel_id = status_channel_id
+        self.positions_channel_id = positions_channel_id
+        self.bilan_channel_id = bilan_channel_id
         self.owner_id = owner_id
         self.cities = cities
         self.sigma = sigma
@@ -217,6 +228,8 @@ class PaperDiscordBot(discord.Client):
         self.alerts_path = data_dir / "pending_alerts.json"
         self.positions_path = data_dir / "paper_positions.json"
         self.status_message_path = data_dir / "status_message.json"
+        self.positions_message_path = data_dir / "positions_message.json"
+        self.bilan_message_path = data_dir / "bilan_message.json"
         self.decision_lock = asyncio.Lock()
 
     async def setup_hook(self):
@@ -232,7 +245,7 @@ class PaperDiscordBot(discord.Client):
                 self.add_view(DecisionView(self, alert["id"], alert["row"].get("url")), message_id=alert["message_id"])
         @self.tree.command(name="bilan", description="Bilan des simulations météo")
         async def bilan(interaction: discord.Interaction):
-            if interaction.user.id != self.owner_id or interaction.channel_id != self.channel_id:
+            if interaction.user.id != self.owner_id or interaction.channel_id not in {self.channel_id, self.bilan_channel_id}:
                 await interaction.response.send_message("Ce bilan est réservé au propriétaire.", ephemeral=True)
                 return
             await interaction.response.send_message(
@@ -241,7 +254,7 @@ class PaperDiscordBot(discord.Client):
             )
         @self.tree.command(name="positions", description="Voir les simulations météo en cours")
         async def positions(interaction: discord.Interaction):
-            if interaction.user.id != self.owner_id or interaction.channel_id != self.channel_id:
+            if interaction.user.id != self.owner_id or interaction.channel_id not in {self.channel_id, self.positions_channel_id}:
                 await interaction.response.send_message("Ces positions sont réservées au propriétaire.", ephemeral=True)
                 return
             await interaction.response.send_message(
@@ -250,6 +263,30 @@ class PaperDiscordBot(discord.Client):
             )
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
+
+    async def upsert_dashboard(self, channel_id: int | None, path: Path, content: str, label: str):
+        if channel_id is None:
+            return
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if saved.get("channel_id") == channel_id and saved.get("message_id"):
+                try:
+                    message = await channel.fetch_message(saved["message_id"])
+                    await message.edit(content=content, suppress=True)
+                    return
+                except discord.NotFound:
+                    pass
+            message = await channel.send(content, suppress_embeds=True)
+            scanner.save_positions(path, {"channel_id": channel_id, "message_id": message.id})
+        except (discord.DiscordException, OSError, ValueError) as error:
+            LOG.warning("Salon %s non mis à jour : %s", label, error)
+
+    async def update_dashboards(self, positions: list[dict], alerts: list[dict]):
+        await self.upsert_dashboard(self.positions_channel_id, self.positions_message_path,
+                                    format_positions(positions), "positions")
+        await self.upsert_dashboard(self.bilan_channel_id, self.bilan_message_path,
+                                    format_bilan(positions, alerts), "bilan")
 
     async def update_status(self, errors: list[str], reason: str | None = None):
         if self.status_channel_id is None:
@@ -346,12 +383,13 @@ class PaperDiscordBot(discord.Client):
             scanner.save_positions(self.positions_path, positions)
             alert["status"] = "accepted"
             save_alerts(self.alerts_path, alerts)
+            await self.update_dashboards(positions, alerts)
             await interaction.message.edit(
-                content=format_alert(latest, "Simulation acceptée · résultat envoyé après résolution"),
+                content=format_alert(latest, "Simulation acceptée · suivi dans le salon positions"),
                 view=None,
             )
             await interaction.followup.send(
-                "Simulation enregistrée. Suis-la avec **/positions** ; je t'enverrai le résultat après résolution.",
+                "Simulation enregistrée. Elle apparaît dans le salon positions ; le résultat ira dans le bilan.",
                 ephemeral=True,
             )
 
@@ -402,16 +440,7 @@ class PaperDiscordBot(discord.Client):
             await asyncio.to_thread(scanner.resolve_alerts, alerts)
             if alerts:
                 save_alerts(self.alerts_path, alerts)
-            total = sum(p.get("paper_pnl_usd", 0) for p in positions if p["status"] == "settled")
-            for position in positions:
-                if position["status"] == "settled" and not position.get("result_notified"):
-                    try:
-                        await channel.send(format_result(position, total))
-                    except discord.DiscordException as error:
-                        LOG.warning("Résultat Discord non envoyé : %s", error)
-                        continue
-                    position["result_notified"] = True
-                    scanner.save_positions(self.positions_path, positions)
+            await self.update_dashboards(positions, alerts)
 
     @monitor.before_loop
     async def before_monitor(self):
@@ -429,17 +458,22 @@ def main():
     token = os.environ.get("DISCORD_BOT_TOKEN") or os.environ.get("DISCORD_TOKEN")
     channel_id = os.environ.get("DISCORD_CHANNEL_ID")
     status_channel_id = os.environ.get("DISCORD_STATUS_CHANNEL_ID")
+    positions_channel_id = os.environ.get("DISCORD_POSITIONS_CHANNEL_ID")
+    bilan_channel_id = os.environ.get("DISCORD_BILAN_CHANNEL_ID")
     owner_id = os.environ.get("DISCORD_OWNER_USER_ID")
     if not token:
         parser.error("DISCORD_BOT_TOKEN ou DISCORD_TOKEN est requis")
     try:
         channel_id = int(channel_id) if channel_id else None
         status_channel_id = int(status_channel_id) if status_channel_id else None
+        positions_channel_id = int(positions_channel_id) if positions_channel_id else None
+        bilan_channel_id = int(bilan_channel_id) if bilan_channel_id else None
         owner_id = int(owner_id) if owner_id else None
     except ValueError:
         parser.error("Les identifiants Discord doivent être numériques")
     logging.basicConfig(level=logging.INFO)
-    PaperDiscordBot(channel_id, owner_id, args.cities, args.sigma, args.data_dir, status_channel_id).run(token)
+    PaperDiscordBot(channel_id, owner_id, args.cities, args.sigma, args.data_dir, status_channel_id,
+                    positions_channel_id, bilan_channel_id).run(token)
 
 
 if __name__ == "__main__":

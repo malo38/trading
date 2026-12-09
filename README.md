@@ -1,6 +1,6 @@
 # Bot météo Polymarket en simulation
 
-Le bot surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Séoul (Incheon), Singapour, Pékin, Amsterdam et Buenos Aires. Lorsqu'un candidat répond aux critères, il envoie un **topo dans Discord** avec trois boutons : **Simuler**, **Passer** et **Détails**, ainsi qu’un lien vers le marché. Seul un clic sur Simuler crée une position fictive. Après résolution officielle, le bot annonce son gain ou sa perte et le cumul des positions réglées. Il ne se connecte à aucun compte Polymarket et ne place aucun ordre.
+Le bot surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Séoul (Incheon), Singapour, Pékin, Amsterdam et Buenos Aires. Lorsqu'un candidat répond aux critères, il envoie un **topo dans Discord** avec trois boutons : **Simuler**, **Passer** et **Détails**, ainsi qu’un lien vers le marché. Seul un clic sur Simuler crée une position fictive. Les simulations en cours et les résultats sont affichés dans deux salons distincts, chacun avec un message actualisé. Il ne se connecte à aucun compte Polymarket et ne place aucun ordre.
 
 ## Données et règle expérimentale
 
@@ -22,7 +22,7 @@ Python 3.10+ et `discord.py` 2.4+ :
 python3 -m pip install -r requirements.txt
 ```
 
-Créer une application avec un bot dans le [portail Discord](https://discord.com/developers/applications). Par défaut, le bot envoie les alertes en message privé au propriétaire de l'application Discord. Définir `DISCORD_CHANNEL_ID` pour le salon des alertes, `DISCORD_STATUS_CHANNEL_ID` pour le salon privé de statut et `DISCORD_OWNER_USER_ID` pour réserver les décisions au propriétaire. Le salon de statut garde un seul message actualisé après chaque scan ; si son dernier contrôle date de plus de 45 minutes, le bot peut être arrêté. Les boutons Discord ne nécessitent pas l'accès privilégié au contenu des messages.
+Créer une application avec un bot dans le [portail Discord](https://discord.com/developers/applications). Par défaut, le bot envoie les alertes en message privé au propriétaire de l'application Discord. Définir `DISCORD_CHANNEL_ID` pour les propositions, `DISCORD_POSITIONS_CHANNEL_ID` pour les simulations en cours, `DISCORD_BILAN_CHANNEL_ID` pour les résultats, `DISCORD_STATUS_CHANNEL_ID` pour le statut et `DISCORD_OWNER_USER_ID` pour réserver les décisions au propriétaire. Accorder l'accès au bot dans chaque salon privé. Positions, bilan et statut gardent chacun un seul message actualisé ; si le dernier contrôle du statut date de plus de 45 minutes, le bot peut être arrêté. Les boutons Discord ne nécessitent pas l'accès privilégié au contenu des messages.
 
 Définir les trois variables d'environnement dans votre terminal ou gestionnaire de secrets, sans placer le jeton dans le code :
 
@@ -37,7 +37,7 @@ Le processus doit rester lancé pour surveiller les marchés. Il scanne au déma
 python3 weather_scan.py --cities paris london
 ```
 
-`data/scans.jsonl` conserve les observations, `data/pending_alerts.json` les alertes et leurs choix, `data/paper_positions.json` les positions fictives. Ces fichiers restent locaux et sont exclus de Git. Une même capitale et un même contrat ne génèrent qu'une alerte par date. La commande privée Discord **/positions** affiche les simulations en cours, leur mise, leur prix d’entrée et les gains/pertes possibles. La commande **/bilan** affiche les simulations réglées, le gain ou la perte fictifs et le score de Brier des signaux résolus. Le bot attend un résultat binaire officiel avant d'annoncer le P/L ; un marché en litige ou annulé reste en attente.
+`data/scans.jsonl` conserve les observations, `data/pending_alerts.json` les alertes et leurs choix, `data/paper_positions.json` les positions fictives. Ces fichiers restent locaux et sont exclus de Git. Une même capitale et un même contrat ne génèrent qu'une alerte par date. Le salon positions affiche les simulations en cours, leur mise, leur prix d’entrée et les gains/pertes possibles. Le salon bilan affiche les simulations réglées, le gain ou la perte fictifs, les derniers résultats et le score de Brier des signaux résolus. Les commandes privées **/positions** et **/bilan** restent disponibles. Le bot attend un résultat binaire officiel avant d'annoncer le P/L ; un marché en litige ou annulé reste en attente.
 
 ## Vérification
 
