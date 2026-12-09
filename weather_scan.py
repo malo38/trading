@@ -26,7 +26,7 @@ CAPITALS = {
     "buenos-aires": "America/Argentina/Buenos_Aires",
 }
 USER_AGENT = "WeatherPaperResearch/0.1 (read-only; local simulation)"
-FEE_BUFFER = 0.02  # USD per share, deliberately conservative placeholder
+WEATHER_TAKER_FEE_RATE = 0.05  # Polymarket weather category, charged in shares on buys
 MIN_MARGIN = 0.05  # Probability margin, exploratory until calibrated
 PAPER_STAKE = 2.0  # USD equivalent, never sent to Polymarket
 
@@ -75,15 +75,34 @@ def station_info(icao: str) -> tuple[float, float]:
     return float(row["lat"]), float(row["lon"])
 
 
+def metar_temperature(raw: str) -> float | None:
+    """Use the temperature named by the market rules, ignoring SPECI reports."""
+    raw = raw.strip()
+    if re.match(r"^(?:METAR\s+)?SPECI\b", raw):
+        return None
+    body, separator, remarks = raw.partition(" RMK ")
+    if separator:
+        group = re.search(r"(?<!\S)T([01])(\d{3})[01]\d{3}(?=\s|=|$)", remarks)
+        if group:
+            value = int(group[2]) / 10
+            return -value if group[1] == "1" else value
+    group = re.search(r"(?<!\S)(M?\d{2})/(?:M?\d{2}|//)(?!\S)", body)
+    if group:
+        return -float(group[1][1:]) if group[1].startswith("M") else float(group[1])
+    return None
+
+
 def observed_max(icao: str, day, tz: ZoneInfo, now: datetime) -> tuple[float | None, int]:
     data = get_json(url("https://aviationweather.gov/api/data/metar", ids=icao, format="json", hours=30))
     values = []
     for row in data:
-        if row.get("icaoId") != icao or row.get("temp") is None:
+        if row.get("icaoId") != icao:
             continue
         stamp = datetime.fromisoformat(row["reportTime"].replace("Z", "+00:00"))
         if stamp <= now and stamp.astimezone(tz).date() == day:
-            values.append(float(row["temp"]))
+            temperature = metar_temperature(str(row.get("rawOb") or ""))
+            if temperature is not None:
+                values.append(temperature)
     return (max(values) if values else None), len(values)
 
 
@@ -145,14 +164,21 @@ def market_label(market: dict) -> str | None:
     return match.group(1) if match and bracket(match.group(1)) else None
 
 
-def yes_probability(label: str, maxima: dict[str, list[float]], sigma: float) -> float:
+def yes_probability(label: str, maxima: dict[str, list[float]], sigma: float,
+                    observed_floor: float | None = None) -> float:
     bounds = bracket(label)
     if not bounds or not maxima:
         raise ValueError("Tranche ou prévisions indisponibles")
     low, high = bounds
+    if observed_floor is not None and observed_floor >= high:
+        return 0.0
     model_probs = []
     for members in maxima.values():
-        probs = [NormalDist(mu=member, sigma=sigma).cdf(high) - NormalDist(mu=member, sigma=sigma).cdf(low) for member in members]
+        probs = []
+        for member in members:
+            forecast = NormalDist(mu=member, sigma=sigma)
+            lower_tail = 0 if observed_floor is not None and observed_floor >= low else forecast.cdf(low)
+            probs.append(forecast.cdf(high) - lower_tail)
         if probs:
             model_probs.append(sum(probs) / len(probs))
     if not model_probs:
@@ -185,10 +211,39 @@ def market_yes_price(market: dict) -> float | None:
         return None
 
 
-def best_ask(token: str) -> tuple[float, float] | None:
+def weather_fee_usd(shares: float, price: float) -> float:
+    return shares * WEATHER_TAKER_FEE_RATE * price * (1 - price)
+
+
+def paper_fill(asks: list[dict], stake: float, min_order_size: float = 0) -> dict | None:
+    """Walk visible asks; simulate a taker buy with a fixed cash budget."""
+    remaining = stake
+    gross_shares = net_shares = fee_usd = 0.0
+    best_price = None
+    for level in sorted(asks, key=lambda item: float(item["price"])):
+        price, size = float(level["price"]), float(level["size"])
+        if not 0 < price < 1 or size <= 0:
+            continue
+        if best_price is None:
+            best_price = price
+        shares = min(size, remaining / price)
+        gross_shares += shares
+        fee_usd += weather_fee_usd(shares, price)
+        net_shares += shares * (1 - WEATHER_TAKER_FEE_RATE * (1 - price))
+        remaining -= shares * price
+        if remaining < 1e-8:
+            break
+    if remaining > 1e-8 or gross_shares < min_order_size or best_price is None:
+        return None
+    # Buy-side taker fees are deducted from shares, not added to the cash stake.
+    return {"best_ask": best_price, "gross_shares": gross_shares,
+            "net_shares": net_shares, "fee_usd": fee_usd,
+            "average_ask": stake / gross_shares, "effective_cost": stake / net_shares}
+
+
+def book_fill(token: str, stake: float) -> dict | None:
     book = get_json(url("https://clob.polymarket.com/book", token_id=token))
-    asks = [(float(row["price"]), float(row["size"])) for row in book.get("asks") or []]
-    return min(asks) if asks else None
+    return paper_fill(book.get("asks") or [], stake, float(book.get("min_order_size") or 0))
 
 
 def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
@@ -219,15 +274,12 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
         yes_price = market_yes_price(market)
         if yes_price is None or not 0.75 <= yes_price <= 0.95:
             continue
-        p_yes = yes_probability(label, maxima, sigma)
-        quote = best_ask(token)
-        if not quote:
-            continue
-        ask, size = quote
-        if ask <= 0 or size * ask < PAPER_STAKE:
+        p_yes = yes_probability(label, maxima, sigma, observed)
+        fill = book_fill(token, PAPER_STAKE)
+        if not fill:
             continue
         p_no = 1 - p_yes
-        edge = p_no - ask - FEE_BUFFER
+        edge = p_no - fill["effective_cost"]
         results.append({
             "city": city, "date": day.isoformat(), "station": icao,
             "market": label, "market_slug": market.get("slug"), "event_slug": slug,
@@ -237,8 +289,11 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
             "models": {name: len(members) for name, members in maxima.items()},
             "hours_to_forecast_peak": round(peak_hours, 2) if peak_hours is not None else None,
             "market_yes_price": yes_price, "p_no_raw": round(p_no, 4),
-            "no_ask": ask, "ask_size": size,
-            "fee_buffer_per_share": FEE_BUFFER, "edge_raw": round(edge, 4),
+            "no_ask": fill["best_ask"], "average_ask": round(fill["average_ask"], 5),
+            "effective_cost": round(fill["effective_cost"], 5),
+            "gross_shares": round(fill["gross_shares"], 8),
+            "net_shares": round(fill["net_shares"], 8),
+            "fee_usd": round(fill["fee_usd"], 5), "edge_raw": round(edge, 4),
             "candidate": peak_hours is not None and 1 <= peak_hours <= 12 and edge >= MIN_MARGIN,
             "paper_stake_usd": PAPER_STAKE,
             "scanned_at": now.isoformat(),
@@ -297,6 +352,41 @@ def resolve_positions(positions: list[dict]):
         position["no_won"] = bool(no_result)
         position["paper_pnl_usd"] = round(position["shares"] * no_result - position["stake_usd"], 4)
         position["settled_checked_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def resolve_alerts(alerts: list[dict]):
+    """Record official outcomes for offered signals, including those passed."""
+    by_condition = {}
+    for alert in alerts:
+        if "resolved_no" in alert or alert.get("status") not in {"accepted", "passed", "expired"}:
+            continue
+        row = alert.get("row") or {}
+        condition = row.get("condition_id")
+        index = row.get("no_outcome_index")
+        if not condition or index is None:
+            continue
+        if condition not in by_condition:
+            try:
+                result = get_json(url("https://data-api.polymarket.com/v2/resolutions", condition=condition))
+                by_condition[condition] = next((r for r in result.get("data") or [] if r.get("condition_id") == condition), None)
+            except (urllib.error.URLError, TimeoutError, ValueError) as error:
+                print(f"Résolution {condition}: {error}", file=sys.stderr)
+                by_condition[condition] = None
+        state = by_condition[condition]
+        if not state or not state.get("resolved_at"):
+            continue
+        try:
+            payouts = [float(p) for p in state["payouts"]]
+            no_result = payouts[index]
+        except (KeyError, ValueError, TypeError, IndexError):
+            continue
+        if len(payouts) != 2 or sorted(payouts) != [0.0, 1.0]:
+            continue
+        alert["resolved_no"] = bool(no_result)
+        alert["resolved_at"] = state["resolved_at"]
+        if row.get("net_shares") and row.get("paper_stake_usd"):
+            alert["paper_pnl_if_taken"] = round(
+                float(row["net_shares"]) * no_result - float(row["paper_stake_usd"]), 4)
 
 
 def run_once(cities: list[str], sigma: float, data_dir: Path):

@@ -34,10 +34,10 @@ def alert_key(row: dict) -> tuple[str, str, str]:
 
 
 def make_position(row: dict, alert_id: str, now: datetime) -> dict:
-    ask = float(row["no_ask"])
     stake = float(row["paper_stake_usd"])
-    cost = ask + scanner.FEE_BUFFER
-    if not row["candidate"] or cost <= 0 or cost >= 1:
+    shares = float(row["net_shares"])
+    cost = float(row["effective_cost"])
+    if not row["candidate"] or shares <= 0 or cost <= 0 or cost >= 1:
         raise ValueError("Signal devenu invalide")
     return {
         "alert_id": alert_id, "city": row["city"], "date": row["date"],
@@ -45,9 +45,9 @@ def make_position(row: dict, alert_id: str, now: datetime) -> dict:
         "market_slug": row["market_slug"], "condition_id": row["condition_id"],
         "no_outcome_index": row["no_outcome_index"],
         "status": "open", "accepted_at": now.isoformat(),
-        "no_ask": ask, "entry_cost_per_share": cost,
-        "stake_usd": stake, "shares": round(stake / cost, 8),
-        "fee_buffer_per_share": scanner.FEE_BUFFER,
+        "no_ask": float(row["no_ask"]), "average_ask": float(row["average_ask"]),
+        "entry_cost_per_share": cost, "fee_usd": float(row["fee_usd"]),
+        "stake_usd": stake, "shares": shares,
     }
 
 
@@ -78,16 +78,39 @@ def open_alerts(alerts: list[dict]) -> list[dict]:
     return [alert for alert in alerts if alert["status"] not in {"expired", "unavailable"}]
 
 
-def format_alert(row: dict) -> str:
+CITY_NAMES = {"london": "Londres", "tokyo": "Tokyo", "paris": "Paris",
+              "madrid": "Madrid", "beijing": "Pékin", "buenos-aires": "Buenos Aires"}
+
+
+def city_name(city: str) -> str:
+    return CITY_NAMES.get(city, city.title())
+
+
+def format_alert(row: dict, status: str | None = None) -> str:
+    extra = f"\n**{status}**" if status else ""
+    effective_cost = row.get("effective_cost", row.get("no_ask", 0) + 0.02)
     return (
-        f"**Signal météo à examiner · {row['city'].title()} · {row['date']}**\n"
-        f"Proposition fictive : **NO sur {row['market']}**, mise **{row['paper_stake_usd']:.2f} $**.\n"
-        f"Station {row['station']} · maximum observé {row['observed_max_c']:.1f} °C "
-        f"({row['observations']} relevés) · pic prévu dans {row['hours_to_forecast_peak']:.1f} h.\n"
-        f"Prix vendeur NO {row['no_ask']:.3f} $ · probabilité NO estimée {row['p_no_raw']:.0%} "
-        f"· écart indicatif {row['edge_raw']:.0%} après réserve de {scanner.FEE_BUFFER:.2f} $/part.\n"
-        "Modèle expérimental, risque de prévision et de liquidité. Le prix sera revérifié au clic.\n"
-        f"[Voir le marché]({row['url']}) · **Aucun ordre réel.**"
+        f"🌤️ **{city_name(row['city'])} · {row['date']}**\n"
+        f"**Scénario : NON à {row['market']}** · mise fictive **{row['paper_stake_usd']:.0f} $**\n"
+        f"Prix avec frais : **{effective_cost:.3f} $/part** · chance estimée : **{row['p_no_raw']:.0%}**\n"
+        f"Écart estimé : **+{row['edge_raw']:.0%}** · prix revérifié si tu cliques sur Simuler."
+        f"{extra}"
+    )
+
+
+def format_details(row: dict) -> str:
+    average_ask = row.get("average_ask", row["no_ask"])
+    effective_cost = row.get("effective_cost", row["no_ask"] + 0.02)
+    fee_usd = row.get("fee_usd", 0)
+    return (
+        f"**Détails · {city_name(row['city'])} · {row['date']}**\n"
+        f"Station {row['station']} : maximum déjà observé {row['observed_max_c']:.1f} °C "
+        f"sur {row['observations']} relevés. Pic prévu dans {row['hours_to_forecast_peak']:.1f} h.\n"
+        f"NO {row['market']} · meilleure offre {row['no_ask']:.3f} $ · "
+        f"prix moyen pour {row['paper_stake_usd']:.0f} $ : {average_ask:.3f} $.\n"
+        f"Frais simulés : {fee_usd:.3f} $ en parts · prix effectif {effective_cost:.3f} $.\n"
+        f"Probabilité modèle {row['p_no_raw']:.0%} · seuil du signal {scanner.MIN_MARGIN:.0%}. "
+        "Prévision expérimentale, sans rentabilité démontrée. Aucun ordre réel."
     )
 
 
@@ -95,17 +118,39 @@ def format_result(position: dict, total_pnl: float) -> str:
     pnl = position["paper_pnl_usd"]
     verb = "gagné" if position["no_won"] else "perdu"
     return (
-        f"**Résultat de simulation · {position['city'].title()} · {position['date']}**\n"
-        f"NO sur {position['market']} : {verb}. Mise fictive {position['stake_usd']:.2f} $, "
-        f"résultat **{pnl:+.2f} $**. Cumul réglé **{total_pnl:+.2f} $**.\n"
-        "Calcul sur le résultat officiel du contrat ; aucun pari réel."
+        f"{'✅' if position['no_won'] else '❌'} **{city_name(position['city'])} · {position['date']} : {verb}**\n"
+        f"NO {position['market']} · mise fictive {position['stake_usd']:.0f} $ · "
+        f"résultat **{pnl:+.2f} $**\n"
+        f"Cumul des simulations réglées : **{total_pnl:+.2f} $**."
+    )
+
+
+def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
+    settled = [p for p in positions if p.get("status") == "settled"]
+    open_count = sum(p.get("status") == "open" for p in positions)
+    pnl = sum(float(p.get("paper_pnl_usd", 0)) for p in settled)
+    unique = {}
+    for alert in alerts:
+        row = alert.get("row") or {}
+        if "resolved_no" in alert and row.get("p_no_raw") is not None:
+            unique.setdefault(row.get("condition_id"), alert)
+    brier = (sum((float(a["row"]["p_no_raw"]) - float(a["resolved_no"])) ** 2
+                 for a in unique.values()) / len(unique)) if unique else None
+    score = f"{brier:.3f}" if brier is not None else "en attente de données"
+    return (
+        "📊 **Bilan météo · simulations uniquement**\n"
+        f"Positions réglées : **{len(settled)}** · en cours : **{open_count}**\n"
+        f"Gain/perte fictif : **{pnl:+.2f} $**\n"
+        f"Signaux résolus pour évaluer la prévision : **{len(unique)}** · score de Brier : **{score}** "
+        "(plus bas = mieux).\n"
+        "Un petit échantillon ne prouve pas une stratégie rentable."
     )
 
 
 class DecisionButton(discord.ui.Button):
     def __init__(self, app: "PaperDiscordBot", alert_id: str, action: str):
         super().__init__(
-            label="Simuler" if action == "accept" else "Passer",
+            label={"accept": "Simuler", "pass": "Passer", "detail": "Détails"}[action],
             style=discord.ButtonStyle.success if action == "accept" else discord.ButtonStyle.secondary,
             custom_id=f"paper:{action}:{alert_id}",
         )
@@ -118,10 +163,13 @@ class DecisionButton(discord.ui.Button):
 
 
 class DecisionView(discord.ui.View):
-    def __init__(self, app: "PaperDiscordBot", alert_id: str):
+    def __init__(self, app: "PaperDiscordBot", alert_id: str, url: str | None = None):
         super().__init__(timeout=None)
         self.add_item(DecisionButton(app, alert_id, "accept"))
         self.add_item(DecisionButton(app, alert_id, "pass"))
+        self.add_item(DecisionButton(app, alert_id, "detail"))
+        if url:
+            self.add_item(discord.ui.Button(label="Marché", url=url))
 
 
 class PaperDiscordBot(discord.Client):
@@ -148,7 +196,16 @@ class PaperDiscordBot(discord.Client):
             await self.channel()
         for alert in load_alerts(self.alerts_path):
             if alert["status"] == "pending":
-                self.add_view(DecisionView(self, alert["id"]), message_id=alert["message_id"])
+                self.add_view(DecisionView(self, alert["id"], alert["row"].get("url")), message_id=alert["message_id"])
+        @self.tree.command(name="bilan", description="Bilan des simulations météo")
+        async def bilan(interaction: discord.Interaction):
+            if interaction.user.id != self.owner_id or interaction.channel_id != self.channel_id:
+                await interaction.response.send_message("Ce bilan est réservé au propriétaire.", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                format_bilan(scanner.load_positions(self.positions_path), load_alerts(self.alerts_path)),
+                ephemeral=True,
+            )
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
 
@@ -158,8 +215,9 @@ class PaperDiscordBot(discord.Client):
         self.ready_notified = True
         try:
             await (await self.channel()).send(
-                "**Suivi météo en simulation actif.** Je vérifie les marchés toutes les 30 minutes. "
-                "Les propositions auront les boutons Simuler et Passer ; aucun ordre réel n'est placé."
+                "🌤️ **Suivi météo actif** · scan toutes les 30 min. "
+                "Clique sur **Simuler** pour une position fictive, **Détails** pour comprendre le signal, "
+                "ou tape **/bilan** pour voir les résultats."
             )
         except discord.DiscordException as error:
             LOG.warning("Message de démarrage Discord non envoyé : %s", error)
@@ -184,10 +242,13 @@ class PaperDiscordBot(discord.Client):
                 await interaction.response.send_message("Cette proposition a déjà été traitée.", ephemeral=True)
                 return
             row = alert["row"]
+            if action == "detail":
+                await interaction.response.send_message(format_details(row), ephemeral=True)
+                return
             if action == "pass":
                 alert["status"] = "passed"
                 save_alerts(self.alerts_path, alerts)
-                await interaction.response.edit_message(content=format_alert(row) + "\n**Choix : passé.**", view=None)
+                await interaction.response.edit_message(content=format_alert(row, "Passé"), view=None)
                 return
 
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -208,7 +269,7 @@ class PaperDiscordBot(discord.Client):
                 LOG.info("Signal écarté pour %s %s : %s", row["city"], row["market"], reason)
                 alert["status"] = "expired"
                 save_alerts(self.alerts_path, alerts)
-                await interaction.message.edit(content=format_alert(row) + f"\n**Signal expiré : {reason}**", view=None)
+                await interaction.message.edit(content=format_alert(row, "Signal expiré"), view=None)
                 await interaction.followup.send(reason + " Aucune simulation créée.", ephemeral=True)
                 return
             positions = scanner.load_positions(self.positions_path)
@@ -216,7 +277,7 @@ class PaperDiscordBot(discord.Client):
             if reason:
                 alert["status"] = "unavailable"
                 save_alerts(self.alerts_path, alerts)
-                await interaction.message.edit(content=format_alert(row) + f"\n**Indisponible : {reason}**", view=None)
+                await interaction.message.edit(content=format_alert(row, "Indisponible"), view=None)
                 await interaction.followup.send(reason, ephemeral=True)
                 return
             position = make_position(latest, alert_id, now)
@@ -225,8 +286,7 @@ class PaperDiscordBot(discord.Client):
             alert["status"] = "accepted"
             save_alerts(self.alerts_path, alerts)
             await interaction.message.edit(
-                content=format_alert(row) + f"\n**Simulation acceptée** au prix NO actualisé {latest['no_ask']:.3f} $ "
-                f"(+ réserve {scanner.FEE_BUFFER:.2f} $/part). Mise fictive {position['stake_usd']:.2f} $.",
+                content=format_alert(latest, "Simulation acceptée · résultat envoyé après résolution"),
                 view=None,
             )
             await interaction.followup.send("Simulation enregistrée. Je t'enverrai le gain ou la perte après résolution.", ephemeral=True)
@@ -255,7 +315,7 @@ class PaperDiscordBot(discord.Client):
                     continue
                 alert_id = secrets.token_hex(8)
                 try:
-                    message = await channel.send(format_alert(row), view=DecisionView(self, alert_id))
+                    message = await channel.send(format_alert(row), view=DecisionView(self, alert_id, row.get("url")), suppress_embeds=True)
                 except discord.DiscordException as error:
                     LOG.warning("Alerte Discord non envoyée : %s", error)
                     break
@@ -268,6 +328,9 @@ class PaperDiscordBot(discord.Client):
             await asyncio.to_thread(scanner.resolve_positions, positions)
             if positions:
                 scanner.save_positions(self.positions_path, positions)
+            await asyncio.to_thread(scanner.resolve_alerts, alerts)
+            if alerts:
+                save_alerts(self.alerts_path, alerts)
             total = sum(p.get("paper_pnl_usd", 0) for p in positions if p["status"] == "settled")
             for position in positions:
                 if position["status"] == "settled" and not position.get("result_notified"):

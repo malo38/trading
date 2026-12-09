@@ -1,19 +1,58 @@
-# Bot météo Polymarket — simulation uniquement
+# Bot météo Polymarket en simulation
 
-Ce service Railway surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Pékin et Buenos Aires. Il lit les prix Polymarket et les prévisions météo, puis envoie en message privé Discord au propriétaire de l'application une proposition fictive avec les boutons **Simuler** et **Passer**. Seul un clic sur Simuler enregistre une position. Après la résolution officielle, il annonce le gain ou la perte simulés et le cumul. Aucun ordre réel n'est placé.
+Le bot surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Pékin et Buenos Aires. Lorsqu'un candidat répond aux critères, il envoie un **topo dans Discord** avec trois boutons : **Simuler**, **Passer** et **Détails**, ainsi qu’un lien vers le marché. Seul un clic sur Simuler crée une position fictive. Après résolution officielle, le bot annonce son gain ou sa perte et le cumul des positions réglées. Il ne se connecte à aucun compte Polymarket et ne place aucun ordre.
 
-## Déploiement
+## Données et règle expérimentale
 
-- Source : `discord_app.py` et `weather_scan.py`.
-- Commande Railway : `python discord_app.py`.
-- Jeton Discord : variable Railway `DISCORD_TOKEN` (ne jamais le mettre dans GitHub).
-- Stockage persistant : volume monté sur `/data` et variable `DATA_DIR=/data`.
-- Par défaut, les alertes arrivent en message privé au propriétaire de l'application Discord. Pour un salon précis, définir aussi `DISCORD_CHANNEL_ID` et `DISCORD_OWNER_USER_ID`.
+- Gamma : marché quotidien, règles et identifiant du contrat.
+- Aviation Weather Center : station ICAO désignée dans les règles et relevés METAR.
+- Open-Meteo Ensemble : scénarios horaires GFS et ECMWF.
+- CLOB : prix vendeur et liquidité du contrat « No ».
+- Polymarket Data API : résultat officiel et montants versés à chaque issue.
 
-Le bot scanne au démarrage puis toutes les 30 minutes. Il propose au plus trois alertes par date et une par capitale. La mise fictive est de 2 $. Le prix et la météo sont revérifiés au clic. Les positions et alertes sont enregistrées dans le volume. Les anciennes commandes de trading XAUUSD/EURUSD sont retirées au démarrage.
+Le bot examine « No » quand le prix indicatif de « Yes » est entre 75 et 95 %, que le pic prévu est dans 1 à 12 heures, et que la probabilité expérimentale de « No » dépasse le coût effectif simulé de 5 points. Le coût parcourt les offres du carnet pour couvrir la mise entière et déduit les frais météo de 5 % selon le prix de chaque offre. La mise simulée est fixe : **2 $**. Au clic, les données sont revérifiées ; si le signal a disparu, rien n'est enregistré. Le bot limite les alertes et les acceptations à **une par capitale et par date**, et **trois par date** au total. Il conserve ainsi au maximum trois propositions quotidiennes, même si vous en passez une.
 
-## Modèle et limites
+Ces seuils sont des hypothèses à mesurer, pas une promesse de rentabilité. Le modèle météo n’est pas encore calibré sur les erreurs historiques de chaque station. Les METAR spéciaux (SPECI) sont exclus et le groupe T en dixièmes de degré est prioritaire selon les règles de résolution. Le résultat simulé utilise le carnet revérifié au clic ; une vraie exécution pourrait différer.
 
-La règle expérimentale examine « No » quand « Yes » coûte entre 75 et 95 %, que le pic prévu est dans 1 à 12 heures et que l'écart estimé dépasse une réserve de frais et une marge de 5 points. Les données viennent de Gamma, CLOB, Aviation Weather Center et Open-Meteo Ensemble. Le résultat vient de l'API officielle de résolution de Polymarket. La stratégie et les prévisions ne sont pas encore calibrées ; aucun rendement n'est garanti. Seuls les marchés avec station de résolution clairement vérifiable sont analysés.
+## Installer et lancer
 
-Un scan manuel : `python weather_scan.py --cities paris london`. Le bot doit rester actif sur Railway pour continuer à envoyer les notifications lorsque l'ordinateur est éteint. Le compte Railway est actuellement en période d'essai : vérifier son solde pour maintenir le service actif au-delà de l'essai.
+Python 3.10+ et `discord.py` 2.4+ :
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
+Créer une application avec un bot dans le [portail Discord](https://discord.com/developers/applications). Par défaut, le bot envoie les alertes en message privé au propriétaire de l'application Discord. Vous pouvez aussi définir `DISCORD_CHANNEL_ID` et `DISCORD_OWNER_USER_ID` pour un salon privé précis. Les boutons Discord ne nécessitent pas l'accès privilégié au contenu des messages.
+
+Définir les trois variables d'environnement dans votre terminal ou gestionnaire de secrets, sans placer le jeton dans le code :
+
+```bash
+export DISCORD_BOT_TOKEN='...'
+python3 discord_app.py
+```
+
+Le processus doit rester lancé pour surveiller les marchés. Il scanne au démarrage puis toutes les 30 minutes. Seul le propriétaire de l'application Discord, ou le compte indiqué par `DISCORD_OWNER_USER_ID`, peut choisir. Les boutons en attente continuent à fonctionner après un redémarrage si `DATA_DIR` pointe vers un volume persistant. L'ancien nom de variable `DISCORD_TOKEN` est aussi accepté pour faciliter le remplacement d'un bot existant. Au démarrage, les anciennes commandes Discord globales du bot de trading sont retirées. Pour essayer le scanner sans Discord :
+
+```bash
+python3 weather_scan.py --cities paris london
+```
+
+`data/scans.jsonl` conserve les observations, `data/pending_alerts.json` les alertes et leurs choix, `data/paper_positions.json` les positions fictives. Ces fichiers restent locaux et sont exclus de Git. Une même capitale et un même contrat ne génèrent qu'une alerte par date. La commande Discord **/bilan** affiche les simulations réglées, le gain ou la perte fictifs et le score de Brier des signaux résolus. Le bot attend un résultat binaire officiel avant d'annoncer le P/L ; un marché en litige ou annulé reste en attente.
+
+## Vérification
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Le fonctionnement en direct exige un accès HTTPS valide aux API et un jeton Discord personnel. Le programme conserve la vérification TLS. En France, Polymarket indique que l'ouverture de positions est interdite ; ce projet reste donc strictement en lecture et en simulation.
+
+## Sources
+
+- [Événements Gamma](https://docs.polymarket.com/api-reference/events/get-event-by-slug)
+- [Carnet d'ordres CLOB](https://docs.polymarket.com/api-reference/market-data/get-order-book)
+- [Frais de trading météo](https://help.polymarket.com/en/articles/13364478-trading-fees)
+- [Résolution officielle](https://docs.polymarket.com/api-reference/markets/get-resolution-state)
+- [Open-Meteo Ensemble](https://open-meteo.com/en/docs/ensemble-api)
+- [Aviation Weather Center](https://aviationweather.gov/data/api/)
+- [Restrictions géographiques Polymarket](https://docs.polymarket.com/api-reference/geoblock)
