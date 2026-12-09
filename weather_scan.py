@@ -392,7 +392,7 @@ def resolve_alerts(alerts: list[dict]):
                 float(row["net_shares"]) * no_result - float(row["paper_stake_usd"]), 4)
 
 
-def run_once(cities: list[str], sigma: float, data_dir: Path):
+def run_once(cities: list[str], sigma: float, data_dir: Path, report: dict | None = None):
     now = datetime.now(timezone.utc)
     rows = []
     errors = []
@@ -405,6 +405,8 @@ def run_once(cities: list[str], sigma: float, data_dir: Path):
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError) as error:
             print(f"{city}: {error}", file=sys.stderr)
             errors.append(city)
+    if report is not None:
+        report["errors"] = errors
     if len(errors) == len(cities):
         raise RuntimeError("Scan incomplet : aucune source Polymarket accessible ou aucun marché vérifiable")
     append_jsonl(data_dir / "scans.jsonl", rows)

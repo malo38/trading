@@ -22,7 +22,7 @@ Python 3.10+ et `discord.py` 2.4+ :
 python3 -m pip install -r requirements.txt
 ```
 
-Créer une application avec un bot dans le [portail Discord](https://discord.com/developers/applications). Par défaut, le bot envoie les alertes en message privé au propriétaire de l'application Discord. Vous pouvez aussi définir `DISCORD_CHANNEL_ID` et `DISCORD_OWNER_USER_ID` pour un salon privé précis. Les boutons Discord ne nécessitent pas l'accès privilégié au contenu des messages.
+Créer une application avec un bot dans le [portail Discord](https://discord.com/developers/applications). Par défaut, le bot envoie les alertes en message privé au propriétaire de l'application Discord. Définir `DISCORD_CHANNEL_ID` pour le salon des alertes, `DISCORD_STATUS_CHANNEL_ID` pour le salon privé de statut et `DISCORD_OWNER_USER_ID` pour réserver les décisions au propriétaire. Le salon de statut garde un seul message actualisé après chaque scan ; si son dernier contrôle date de plus de 45 minutes, le bot peut être arrêté. Les boutons Discord ne nécessitent pas l'accès privilégié au contenu des messages.
 
 Définir les trois variables d'environnement dans votre terminal ou gestionnaire de secrets, sans placer le jeton dans le code :
 

@@ -204,18 +204,20 @@ class DecisionView(discord.ui.View):
 
 
 class PaperDiscordBot(discord.Client):
-    def __init__(self, channel_id: int | None, owner_id: int | None, cities: list[str], sigma: float, data_dir: Path):
+    def __init__(self, channel_id: int | None, owner_id: int | None, cities: list[str], sigma: float,
+                 data_dir: Path, status_channel_id: int | None = None):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
         self.channel_id = channel_id
+        self.status_channel_id = status_channel_id
         self.owner_id = owner_id
         self.cities = cities
         self.sigma = sigma
         self.data_dir = data_dir
         self.alerts_path = data_dir / "pending_alerts.json"
         self.positions_path = data_dir / "paper_positions.json"
+        self.status_message_path = data_dir / "status_message.json"
         self.decision_lock = asyncio.Lock()
-        self.ready_notified = False
 
     async def setup_hook(self):
         if self.owner_id is None:
@@ -249,18 +251,37 @@ class PaperDiscordBot(discord.Client):
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
 
-    async def on_ready(self):
-        if self.ready_notified:
+    async def update_status(self, errors: list[str], reason: str | None = None):
+        if self.status_channel_id is None:
             return
-        self.ready_notified = True
+        stamp = int(datetime.now(timezone.utc).timestamp())
+        if reason:
+            state = "🔴 **Scan indisponible**"
+        elif errors:
+            state = "🟠 **Fonctionnement partiel**"
+        else:
+            state = "🟢 **Fonctionnel**"
+        details = f"\nProblème : {reason}" if reason else ""
+        if errors:
+            details += f"\nVilles non vérifiées : {', '.join(errors)}"
+        content = (f"{state}\nDernier contrôle : <t:{stamp}:F> (<t:{stamp}:R>)"
+                   f"\nScan prévu toutes les 30 min · {len(self.cities)} villes suivies."
+                   f"{details}\nSi le dernier contrôle date de plus de 45 min, le bot peut être arrêté.")
         try:
-            await (await self.channel()).send(
-                "🌤️ **Suivi météo actif** · scan toutes les 30 min. "
-                "Clique sur **Simuler** pour une position fictive, **Détails** pour comprendre le signal, "
-                "tape **/positions** pour les simulations en cours ou **/bilan** pour les résultats."
-            )
-        except discord.DiscordException as error:
-            LOG.warning("Message de démarrage Discord non envoyé : %s", error)
+            channel = self.get_channel(self.status_channel_id) or await self.fetch_channel(self.status_channel_id)
+            saved = json.loads(self.status_message_path.read_text()) if self.status_message_path.exists() else {}
+            if saved.get("channel_id") == self.status_channel_id and saved.get("message_id"):
+                try:
+                    message = await channel.fetch_message(saved["message_id"])
+                    await message.edit(content=content)
+                    return
+                except discord.NotFound:
+                    pass
+            message = await channel.send(content)
+            scanner.save_positions(self.status_message_path,
+                                   {"channel_id": self.status_channel_id, "message_id": message.id})
+        except (discord.DiscordException, OSError, ValueError) as error:
+            LOG.warning("Statut Discord non mis à jour : %s", error)
 
     async def channel(self):
         if self.channel_id is None:
@@ -340,12 +361,18 @@ class PaperDiscordBot(discord.Client):
             channel = await self.channel()
         except discord.DiscordException as error:
             LOG.warning("Salon Discord indisponible : %s", error)
+            await self.update_status([], "Salon d'alertes indisponible")
             return
+        scan_report = {}
         try:
-            rows = await asyncio.to_thread(scanner.run_once, self.cities, self.sigma, self.data_dir)
+            rows = await asyncio.to_thread(scanner.run_once, self.cities, self.sigma, self.data_dir,
+                                           report=scan_report)
         except Exception as error:
             LOG.warning("Scan météo : %s", error)
+            await self.update_status(scan_report.get("errors", []), "Aucun marché vérifiable")
             rows = []
+        else:
+            await self.update_status(scan_report.get("errors", []))
         async with self.decision_lock:
             alerts = load_alerts(self.alerts_path)
             active_alerts = open_alerts(alerts)
@@ -361,6 +388,7 @@ class PaperDiscordBot(discord.Client):
                     message = await channel.send(format_alert(row), view=DecisionView(self, alert_id, row.get("url")), suppress_embeds=True)
                 except discord.DiscordException as error:
                     LOG.warning("Alerte Discord non envoyée : %s", error)
+                    await self.update_status([], "Envoi des alertes impossible")
                     break
                 alerts.append({"id": alert_id, "row": row, "message_id": message.id, "status": "pending"})
                 active_alerts.append(alerts[-1])
@@ -400,16 +428,18 @@ def main():
         parser.error("--sigma doit être positif")
     token = os.environ.get("DISCORD_BOT_TOKEN") or os.environ.get("DISCORD_TOKEN")
     channel_id = os.environ.get("DISCORD_CHANNEL_ID")
+    status_channel_id = os.environ.get("DISCORD_STATUS_CHANNEL_ID")
     owner_id = os.environ.get("DISCORD_OWNER_USER_ID")
     if not token:
         parser.error("DISCORD_BOT_TOKEN ou DISCORD_TOKEN est requis")
     try:
         channel_id = int(channel_id) if channel_id else None
+        status_channel_id = int(status_channel_id) if status_channel_id else None
         owner_id = int(owner_id) if owner_id else None
     except ValueError:
         parser.error("Les identifiants Discord doivent être numériques")
     logging.basicConfig(level=logging.INFO)
-    PaperDiscordBot(channel_id, owner_id, args.cities, args.sigma, args.data_dir).run(token)
+    PaperDiscordBot(channel_id, owner_id, args.cities, args.sigma, args.data_dir, status_channel_id).run(token)
 
 
 if __name__ == "__main__":
