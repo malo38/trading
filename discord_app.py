@@ -79,7 +79,8 @@ def open_alerts(alerts: list[dict]) -> list[dict]:
 
 
 CITY_NAMES = {"london": "Londres", "tokyo": "Tokyo", "paris": "Paris",
-              "madrid": "Madrid", "beijing": "Pékin", "buenos-aires": "Buenos Aires"}
+              "madrid": "Madrid", "beijing": "Pékin", "buenos-aires": "Buenos Aires",
+              "seoul": "Séoul (Incheon)", "amsterdam": "Amsterdam", "singapore": "Singapour"}
 
 
 def city_name(city: str) -> str:

@@ -1,6 +1,6 @@
 # Bot météo Polymarket en simulation
 
-Le bot surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Pékin et Buenos Aires. Lorsqu'un candidat répond aux critères, il envoie un **topo dans Discord** avec trois boutons : **Simuler**, **Passer** et **Détails**, ainsi qu’un lien vers le marché. Seul un clic sur Simuler crée une position fictive. Après résolution officielle, le bot annonce son gain ou sa perte et le cumul des positions réglées. Il ne se connecte à aucun compte Polymarket et ne place aucun ordre.
+Le bot surveille les marchés de température maximale de Paris, Londres, Madrid, Tokyo, Séoul (Incheon), Singapour, Pékin, Amsterdam et Buenos Aires. Lorsqu'un candidat répond aux critères, il envoie un **topo dans Discord** avec trois boutons : **Simuler**, **Passer** et **Détails**, ainsi qu’un lien vers le marché. Seul un clic sur Simuler crée une position fictive. Après résolution officielle, le bot annonce son gain ou sa perte et le cumul des positions réglées. Il ne se connecte à aucun compte Polymarket et ne place aucun ordre.
 
 ## Données et règle expérimentale
 

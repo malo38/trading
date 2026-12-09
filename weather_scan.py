@@ -22,7 +22,10 @@ CAPITALS = {
     "london": "Europe/London",
     "madrid": "Europe/Madrid",
     "tokyo": "Asia/Tokyo",
+    "seoul": "Asia/Seoul",
+    "singapore": "Asia/Singapore",
     "beijing": "Asia/Shanghai",
+    "amsterdam": "Europe/Amsterdam",
     "buenos-aires": "America/Argentina/Buenos_Aires",
 }
 USER_AGENT = "WeatherPaperResearch/0.1 (read-only; local simulation)"
