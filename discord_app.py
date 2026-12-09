@@ -147,6 +147,36 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     )
 
 
+def format_positions(positions: list[dict]) -> str:
+    pending = sorted(
+        (p for p in positions if p.get("status") == "open"),
+        key=lambda p: p.get("accepted_at", ""), reverse=True,
+    )
+    if not pending:
+        return "📭 **Aucune simulation en cours.** Les positions terminées sont dans **/bilan**."
+    total_stake = sum(float(p["stake_usd"]) for p in pending)
+    lines = [f"📋 **{len(pending)} simulation(s) en cours** · mises fictives : **{total_stake:.2f} $**"]
+    for position in pending[:5]:
+        stake = float(position["stake_usd"])
+        shares = float(position["shares"])
+        cost = float(position.get("entry_cost_per_share") or stake / shares)
+        win = shares - stake
+        slug = position.get("event_slug")
+        market_slug = position.get("market_slug")
+        market_url = f"https://polymarket.com/event/{slug}"
+        if market_slug:
+            market_url += f"?marketSlug={market_slug}"
+        lines.append(
+            f"\n**{city_name(position['city'])} · {position['date']}** — NON à {position['market']}\n"
+            f"Mise {stake:.2f} $ · entrée {cost:.3f} $/part · "
+            f"si gagné **+{win:.2f} $**, sinon **−{stake:.2f} $** · [Marché]({market_url})"
+        )
+    if len(pending) > 5:
+        lines.append(f"\n{len(pending) - 5} autre(s) simulation(s) en cours.")
+    lines.append("\nRésultat en attente de la résolution officielle. Aucun gain n'est encore acquis.")
+    return "\n".join(lines)
+
+
 class DecisionButton(discord.ui.Button):
     def __init__(self, app: "PaperDiscordBot", alert_id: str, action: str):
         super().__init__(
@@ -206,6 +236,15 @@ class PaperDiscordBot(discord.Client):
                 format_bilan(scanner.load_positions(self.positions_path), load_alerts(self.alerts_path)),
                 ephemeral=True,
             )
+        @self.tree.command(name="positions", description="Voir les simulations météo en cours")
+        async def positions(interaction: discord.Interaction):
+            if interaction.user.id != self.owner_id or interaction.channel_id != self.channel_id:
+                await interaction.response.send_message("Ces positions sont réservées au propriétaire.", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                format_positions(scanner.load_positions(self.positions_path)), ephemeral=True,
+                suppress_embeds=True,
+            )
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
 
@@ -217,7 +256,7 @@ class PaperDiscordBot(discord.Client):
             await (await self.channel()).send(
                 "🌤️ **Suivi météo actif** · scan toutes les 30 min. "
                 "Clique sur **Simuler** pour une position fictive, **Détails** pour comprendre le signal, "
-                "ou tape **/bilan** pour voir les résultats."
+                "tape **/positions** pour les simulations en cours ou **/bilan** pour les résultats."
             )
         except discord.DiscordException as error:
             LOG.warning("Message de démarrage Discord non envoyé : %s", error)
@@ -289,7 +328,10 @@ class PaperDiscordBot(discord.Client):
                 content=format_alert(latest, "Simulation acceptée · résultat envoyé après résolution"),
                 view=None,
             )
-            await interaction.followup.send("Simulation enregistrée. Je t'enverrai le gain ou la perte après résolution.", ephemeral=True)
+            await interaction.followup.send(
+                "Simulation enregistrée. Suis-la avec **/positions** ; je t'enverrai le résultat après résolution.",
+                ephemeral=True,
+            )
 
     @tasks.loop(minutes=30)
     async def monitor(self):

@@ -37,7 +37,7 @@ Le processus doit rester lancé pour surveiller les marchés. Il scanne au déma
 python3 weather_scan.py --cities paris london
 ```
 
-`data/scans.jsonl` conserve les observations, `data/pending_alerts.json` les alertes et leurs choix, `data/paper_positions.json` les positions fictives. Ces fichiers restent locaux et sont exclus de Git. Une même capitale et un même contrat ne génèrent qu'une alerte par date. La commande Discord **/bilan** affiche les simulations réglées, le gain ou la perte fictifs et le score de Brier des signaux résolus. Le bot attend un résultat binaire officiel avant d'annoncer le P/L ; un marché en litige ou annulé reste en attente.
+`data/scans.jsonl` conserve les observations, `data/pending_alerts.json` les alertes et leurs choix, `data/paper_positions.json` les positions fictives. Ces fichiers restent locaux et sont exclus de Git. Une même capitale et un même contrat ne génèrent qu'une alerte par date. La commande privée Discord **/positions** affiche les simulations en cours, leur mise, leur prix d’entrée et les gains/pertes possibles. La commande **/bilan** affiche les simulations réglées, le gain ou la perte fictifs et le score de Brier des signaux résolus. Le bot attend un résultat binaire officiel avant d'annoncer le P/L ; un marché en litige ou annulé reste en attente.
 
 ## Vérification
 
