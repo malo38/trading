@@ -118,6 +118,7 @@ class PaperDiscordBot(discord.Client):
         self.alerts_path = data_dir / "pending_alerts.json"
         self.positions_path = data_dir / "paper_positions.json"
         self.decision_lock = asyncio.Lock()
+        self.ready_notified = False
 
     async def setup_hook(self):
         if self.owner_id is None:
@@ -132,6 +133,18 @@ class PaperDiscordBot(discord.Client):
                 self.add_view(DecisionView(self, alert["id"]), message_id=alert["message_id"])
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
+
+    async def on_ready(self):
+        if self.ready_notified:
+            return
+        self.ready_notified = True
+        try:
+            await (await self.channel()).send(
+                "**Suivi météo en simulation actif.** Je vérifie les marchés toutes les 30 minutes. "
+                "Les propositions auront les boutons Simuler et Passer ; aucun ordre réel n'est placé."
+            )
+        except discord.DiscordException as error:
+            LOG.warning("Message de démarrage Discord non envoyé : %s", error)
 
     async def channel(self):
         if self.channel_id is None:

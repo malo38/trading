@@ -277,7 +277,7 @@ def resolve_positions(positions: list[dict]):
             try:
                 result = get_json(url("https://data-api.polymarket.com/v2/resolutions", condition=condition))
                 by_condition[condition] = next((r for r in result.get("data") or [] if r.get("condition_id") == condition), None)
-            except (urllib.error.URLError, ValueError) as error:
+            except (urllib.error.URLError, TimeoutError, ValueError) as error:
                 print(f"Résolution {condition}: {error}", file=sys.stderr)
                 by_condition[condition] = None
         state = by_condition[condition]
@@ -309,7 +309,7 @@ def run_once(cities: list[str], sigma: float, data_dir: Path):
         except urllib.error.HTTPError as error:
             print(f"{city}: HTTP {error.code} ({error.reason})", file=sys.stderr)
             errors.append(city)
-        except (urllib.error.URLError, ValueError, KeyError, TypeError) as error:
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError) as error:
             print(f"{city}: {error}", file=sys.stderr)
             errors.append(city)
     if len(errors) == len(cities):
