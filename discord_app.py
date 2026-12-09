@@ -43,6 +43,7 @@ def make_position(row: dict, alert_id: str, now: datetime) -> dict:
         "alert_id": alert_id, "city": row["city"], "date": row["date"],
         "market": row["market"], "event_slug": row["event_slug"],
         "market_slug": row["market_slug"], "condition_id": row["condition_id"],
+        "no_token_id": row.get("no_token_id"),
         "no_outcome_index": row["no_outcome_index"],
         "status": "open", "accepted_at": now.isoformat(),
         "no_ask": float(row["no_ask"]), "average_ask": float(row["average_ask"]),
@@ -127,7 +128,7 @@ def format_result(position: dict, total_pnl: float) -> str:
 
 
 def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
-    settled = [p for p in positions if p.get("status") == "settled"]
+    settled = [p for p in positions if p.get("status") in {"settled", "closed"}]
     open_count = sum(p.get("status") == "open" for p in positions)
     pnl = sum(float(p.get("paper_pnl_usd", 0)) for p in settled)
     unique = {}
@@ -140,18 +141,19 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     score = f"{brier:.3f}" if brier is not None else "en attente de données"
     summary = (
         "📊 **Bilan météo · simulations uniquement**\n"
-        f"Positions réglées : **{len(settled)}** · en cours : **{open_count}**\n"
+        f"Positions terminées : **{len(settled)}** · en cours : **{open_count}**\n"
         f"Gain/perte fictif : **{pnl:+.2f} $**\n"
         f"Signaux résolus pour évaluer la prévision : **{len(unique)}** · score de Brier : **{score}** "
         "(plus bas = mieux).\n"
         "Un petit échantillon ne prouve pas une stratégie rentable."
     )
-    recent = sorted(settled, key=lambda p: p.get("settled_checked_at", ""), reverse=True)[:5]
+    recent = sorted(settled, key=lambda p: p.get("closed_at") or p.get("settled_checked_at", ""), reverse=True)[:5]
     if recent:
         summary += "\n\n**Derniers résultats**"
         for position in recent:
-            summary += (f"\n{'✅' if position.get('no_won') else '❌'} "
-                        f"{city_name(position['city'])} · {position['date']} · "
+            summary += (f"\n{'🔒' if position['status'] == 'closed' else ('✅' if position.get('no_won') else '❌')} "
+                        f"{city_name(position['city'])} · {position['date']} "
+                        f"({'vente simulée' if position['status'] == 'closed' else 'résolution'}) · "
                         f"{float(position['paper_pnl_usd']):+.2f} $")
     return summary
 
@@ -180,10 +182,72 @@ def format_positions(positions: list[dict]) -> str:
             f"Mise {stake:.2f} $ · entrée {cost:.3f} $/part · "
             f"si gagné **+{win:.2f} $**, sinon **−{stake:.2f} $** · [Marché]({market_url})"
         )
+        quote = position.get("exit_quote") or {}
+        if quote.get("available"):
+            stamp = int(datetime.fromisoformat(quote["quoted_at"]).timestamp())
+            lines.append(
+                f"OUI indicatif **{1 - float(position['no_ask']):.0%} → {quote['yes_indicative']:.0%}** · "
+                f"NON vendeur **{quote['best_bid']:.3f} $/part** · "
+                f"si clôturé : **{quote['proceeds_usd']:.2f} $ récupérés**, "
+                f"**{quote['pnl_usd']:+.2f} $** net (frais estimés inclus) · <t:{stamp}:R>"
+            )
+        else:
+            lines.append("Prix de clôture indisponible : carnet ou liquidité insuffisante.")
     if len(pending) > 5:
         lines.append(f"\n{len(pending) - 5} autre(s) simulation(s) en cours.")
     lines.append("\nRésultat en attente de la résolution officielle. Aucun gain n'est encore acquis.")
     return "\n".join(lines)
+
+
+def sell_fill(bids: list[dict], shares: float, fee_rate: float, min_order_size: float = 0) -> dict | None:
+    """Estimate an immediate sale by walking bids for the whole position."""
+    if shares <= 0 or shares < min_order_size or not 0 <= fee_rate <= 1:
+        return None
+    remaining = shares
+    gross = fee = 0.0
+    valid = []
+    for level in bids:
+        try:
+            price, size = float(level["price"]), float(level["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 < price < 1 and size > 0:
+            valid.append((price, size))
+    if not valid:
+        return None
+    for price, size in sorted(valid, reverse=True):
+        amount = min(remaining, size)
+        gross += amount * price
+        fee += amount * fee_rate * price * (1 - price)
+        remaining -= amount
+        if remaining <= 1e-8:
+            break
+    if remaining > 1e-8:
+        return None
+    return {"best_bid": max(price for price, _ in valid),
+            "gross_usd": round(gross, 5), "fee_usd": round(fee, 5),
+            "proceeds_usd": round(gross - fee, 5)}
+
+
+def quote_exit(position: dict, token_id: str) -> dict:
+    """Read public CLOB data only; never submit an order."""
+    info = scanner.get_json(f"https://clob.polymarket.com/clob-markets/{position['condition_id']}")
+    fee_config = info.get("fd")
+    fee_rate = float(fee_config.get("r", 0)) if isinstance(fee_config, dict) else 0.0
+    book = scanner.get_json(scanner.url("https://clob.polymarket.com/book", token_id=token_id))
+    if book.get("market") != position["condition_id"]:
+        raise ValueError("Le carnet ne correspond pas au marché suivi")
+    fill = sell_fill(book.get("bids") or [], float(position["shares"]), fee_rate,
+                     float(book.get("min_order_size") or 0))
+    if not fill:
+        return {"available": False, "quoted_at": datetime.now(timezone.utc).isoformat()}
+    asks = [float(a["price"]) for a in book.get("asks") or []
+            if a.get("price") is not None and 0 < float(a["price"]) < 1]
+    no_mid = (fill["best_bid"] + min(asks)) / 2 if asks else fill["best_bid"]
+    return {"available": True, **fill,
+            "yes_indicative": round(1 - no_mid, 4),
+            "pnl_usd": round(fill["proceeds_usd"] - float(position["stake_usd"]), 5),
+            "quoted_at": datetime.now(timezone.utc).isoformat()}
 
 
 class DecisionButton(discord.ui.Button):
@@ -209,6 +273,41 @@ class DecisionView(discord.ui.View):
         self.add_item(DecisionButton(app, alert_id, "detail"))
         if url:
             self.add_item(discord.ui.Button(label="Marché", url=url))
+
+
+class ClosePositionButton(discord.ui.Button):
+    def __init__(self, app: "PaperDiscordBot", position: dict):
+        super().__init__(label=f"Clore {city_name(position['city'])}",
+                         style=discord.ButtonStyle.primary,
+                         custom_id=f"paper:close:{position['alert_id']}")
+        self.app = app
+        self.alert_id = position["alert_id"]
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.app.preview_close(interaction, self.alert_id)
+
+
+class ClosePositionView(discord.ui.View):
+    def __init__(self, app: "PaperDiscordBot", positions: list[dict]):
+        super().__init__(timeout=None)
+        for position in positions[:5]:
+            self.add_item(ClosePositionButton(app, position))
+
+
+class ConfirmCloseView(discord.ui.View):
+    def __init__(self, app: "PaperDiscordBot", alert_id: str, preview_proceeds: float):
+        super().__init__(timeout=60)
+        self.app = app
+        self.alert_id = alert_id
+        self.preview_proceeds = preview_proceeds
+
+    @discord.ui.button(label="Confirmer la clôture fictive", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.app.confirm_close(interaction, self.alert_id, self.preview_proceeds)
+
+    @discord.ui.button(label="Garder la position", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Position conservée.", view=None)
 
 
 class PaperDiscordBot(discord.Client):
@@ -243,6 +342,11 @@ class PaperDiscordBot(discord.Client):
         for alert in load_alerts(self.alerts_path):
             if alert["status"] == "pending":
                 self.add_view(DecisionView(self, alert["id"], alert["row"].get("url")), message_id=alert["message_id"])
+        if self.positions_message_path.exists():
+            saved = json.loads(self.positions_message_path.read_text(encoding="utf-8"))
+            pending = [p for p in scanner.load_positions(self.positions_path) if p.get("status") == "open"]
+            if saved.get("message_id") and pending:
+                self.add_view(ClosePositionView(self, pending), message_id=saved["message_id"])
         @self.tree.command(name="bilan", description="Bilan des simulations météo")
         async def bilan(interaction: discord.Interaction):
             if interaction.user.id != self.owner_id or interaction.channel_id not in {self.channel_id, self.bilan_channel_id}:
@@ -263,8 +367,10 @@ class PaperDiscordBot(discord.Client):
             )
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
+        self.position_monitor.start()
 
-    async def upsert_dashboard(self, channel_id: int | None, path: Path, content: str, label: str):
+    async def upsert_dashboard(self, channel_id: int | None, path: Path, content: str, label: str,
+                               view: discord.ui.View | None = None):
         if channel_id is None:
             return
         try:
@@ -273,20 +379,128 @@ class PaperDiscordBot(discord.Client):
             if saved.get("channel_id") == channel_id and saved.get("message_id"):
                 try:
                     message = await channel.fetch_message(saved["message_id"])
-                    await message.edit(content=content, suppress=True)
+                    await message.edit(content=content, suppress=True, view=view)
                     return
                 except discord.NotFound:
                     pass
-            message = await channel.send(content, suppress_embeds=True)
+            message = await channel.send(content, suppress_embeds=True, view=view)
             scanner.save_positions(path, {"channel_id": channel_id, "message_id": message.id})
         except (discord.DiscordException, OSError, ValueError) as error:
             LOG.warning("Salon %s non mis à jour : %s", label, error)
 
     async def update_dashboards(self, positions: list[dict], alerts: list[dict]):
+        pending = sorted((p for p in positions if p.get("status") == "open"),
+                         key=lambda p: p.get("accepted_at", ""), reverse=True)
         await self.upsert_dashboard(self.positions_channel_id, self.positions_message_path,
-                                    format_positions(positions), "positions")
+                                    format_positions(positions), "positions",
+                                    ClosePositionView(self, pending) if pending else None)
         await self.upsert_dashboard(self.bilan_channel_id, self.bilan_message_path,
                                     format_bilan(positions, alerts), "bilan")
+
+    def token_for_position(self, position: dict, alerts: list[dict]) -> str | None:
+        if position.get("no_token_id"):
+            return str(position["no_token_id"])
+        alert = next((a for a in alerts if a.get("id") == position.get("alert_id")), None)
+        token = (alert or {}).get("row", {}).get("no_token_id")
+        if token:
+            position["no_token_id"] = str(token)
+            return str(token)
+        return None
+
+    async def refresh_quotes(self, positions: list[dict], alerts: list[dict]):
+        for position in positions:
+            if position.get("status") != "open":
+                continue
+            token = self.token_for_position(position, alerts)
+            if not token:
+                position["exit_quote"] = {"available": False}
+                continue
+            try:
+                position["exit_quote"] = await asyncio.to_thread(quote_exit, position, token)
+            except Exception as error:
+                LOG.warning("Prix de sortie %s : %s", position.get("city"), error)
+                position["exit_quote"] = {"available": False}
+
+    async def preview_close(self, interaction: discord.Interaction, alert_id: str):
+        if interaction.user.id != self.owner_id or interaction.channel_id != self.positions_channel_id:
+            await interaction.response.send_message("Ce choix est réservé au propriétaire.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.decision_lock:
+            positions = scanner.load_positions(self.positions_path)
+            position = next((p for p in positions if p.get("alert_id") == alert_id and p.get("status") == "open"), None)
+            if not position:
+                await interaction.followup.send("Cette position n'est plus ouverte.", ephemeral=True)
+                return
+            alerts = load_alerts(self.alerts_path)
+            token = self.token_for_position(position, alerts)
+            if not token:
+                await interaction.followup.send("Identifiant du contrat indisponible : clôture impossible.", ephemeral=True)
+                return
+            try:
+                quote = await asyncio.to_thread(quote_exit, position, token)
+            except Exception as error:
+                LOG.warning("Prévisualisation de clôture : %s", error)
+                quote = {"available": False}
+            position["exit_quote"] = quote
+            scanner.save_positions(self.positions_path, positions)
+            await self.update_dashboards(positions, alerts)
+            if not quote.get("available"):
+                await interaction.followup.send("Pas assez d'acheteurs dans le carnet pour clore toute la position.", ephemeral=True)
+                return
+            await interaction.followup.send(
+                f"**Clôture fictive · {city_name(position['city'])}**\n"
+                f"Vente de {position['shares']:.2f} parts NON sur les offres d'achat.\n"
+                f"Montant récupéré : **{quote['proceeds_usd']:.2f} $** · "
+                f"gain/perte : **{quote['pnl_usd']:+.2f} $** après frais estimés.\n"
+                "Le prix sera revérifié à la confirmation.",
+                view=ConfirmCloseView(self, alert_id, quote["proceeds_usd"]), ephemeral=True)
+
+    async def confirm_close(self, interaction: discord.Interaction, alert_id: str, preview_proceeds: float):
+        if interaction.user.id != self.owner_id or interaction.channel_id != self.positions_channel_id:
+            await interaction.response.send_message("Ce choix est réservé au propriétaire.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.decision_lock:
+            positions = scanner.load_positions(self.positions_path)
+            position = next((p for p in positions if p.get("alert_id") == alert_id and p.get("status") == "open"), None)
+            if not position:
+                await interaction.followup.send("Cette position n'est plus ouverte.", ephemeral=True)
+                return
+            alerts = load_alerts(self.alerts_path)
+            token = self.token_for_position(position, alerts)
+            if not token:
+                await interaction.followup.send("Identifiant du contrat indisponible.", ephemeral=True)
+                return
+            try:
+                await asyncio.to_thread(scanner.resolve_positions, [position])
+                if position["status"] == "settled":
+                    scanner.save_positions(self.positions_path, positions)
+                    await self.update_dashboards(positions, alerts)
+                    await interaction.followup.send("Le marché est déjà résolu : résultat officiel affiché au bilan.", ephemeral=True)
+                    return
+                quote = await asyncio.to_thread(quote_exit, position, token)
+            except Exception as error:
+                LOG.warning("Confirmation de clôture : %s", error)
+                await interaction.followup.send("Prix ou résolution indisponible : position conservée.", ephemeral=True)
+                return
+            if not quote.get("available"):
+                await interaction.followup.send("Liquidité insuffisante : position conservée.", ephemeral=True)
+                return
+            if quote["proceeds_usd"] < preview_proceeds * 0.95:
+                position["exit_quote"] = quote
+                scanner.save_positions(self.positions_path, positions)
+                await self.update_dashboards(positions, alerts)
+                await interaction.followup.send("Le montant récupérable a baissé de plus de 5 % : position conservée. Relance la clôture pour voir le nouveau prix.", ephemeral=True)
+                return
+            position.update(status="closed", closed_at=datetime.now(timezone.utc).isoformat(),
+                            exit_quote=quote, paper_pnl_usd=quote["pnl_usd"],
+                            exit_proceeds_usd=quote["proceeds_usd"])
+            scanner.save_positions(self.positions_path, positions)
+            await self.update_dashboards(positions, alerts)
+            await interaction.followup.send(
+                f"🔒 Position clôturée **en simulation** : {quote['proceeds_usd']:.2f} $ récupérés, "
+                f"**{quote['pnl_usd']:+.2f} $**. Aucun ordre réel envoyé.", ephemeral=True)
 
     async def update_status(self, errors: list[str], reason: str | None = None):
         if self.status_channel_id is None:
@@ -383,6 +597,8 @@ class PaperDiscordBot(discord.Client):
             scanner.save_positions(self.positions_path, positions)
             alert["status"] = "accepted"
             save_alerts(self.alerts_path, alerts)
+            await self.refresh_quotes(positions, alerts)
+            scanner.save_positions(self.positions_path, positions)
             await self.update_dashboards(positions, alerts)
             await interaction.message.edit(
                 content=format_alert(latest, "Simulation acceptée · suivi dans le salon positions"),
@@ -440,10 +656,28 @@ class PaperDiscordBot(discord.Client):
             await asyncio.to_thread(scanner.resolve_alerts, alerts)
             if alerts:
                 save_alerts(self.alerts_path, alerts)
+            await self.refresh_quotes(positions, alerts)
+            if positions:
+                scanner.save_positions(self.positions_path, positions)
+            await self.update_dashboards(positions, alerts)
+
+    @tasks.loop(minutes=2)
+    async def position_monitor(self):
+        async with self.decision_lock:
+            positions = scanner.load_positions(self.positions_path)
+            if not any(p.get("status") == "open" for p in positions):
+                return
+            alerts = load_alerts(self.alerts_path)
+            await self.refresh_quotes(positions, alerts)
+            scanner.save_positions(self.positions_path, positions)
             await self.update_dashboards(positions, alerts)
 
     @monitor.before_loop
     async def before_monitor(self):
+        await self.wait_until_ready()
+
+    @position_monitor.before_loop
+    async def before_position_monitor(self):
         await self.wait_until_ready()
 
 
