@@ -47,6 +47,7 @@ def make_position(row: dict, alert_id: str, now: datetime) -> dict:
         "status": "open", "accepted_at": now.isoformat(),
         "no_ask": float(row["no_ask"]), "average_ask": float(row["average_ask"]),
         "entry_cost_per_share": cost, "fee_usd": float(row["fee_usd"]),
+        "model_no_support": row.get("model_no_support"),
         "stake_usd": stake, "shares": shares,
     }
 
@@ -92,7 +93,7 @@ def format_alert(row: dict, status: str | None = None) -> str:
     return (
         f"🌤️ **{city_name(row['city'])} · {row['date']}**\n"
         f"**Scénario : NON à {row['market']}** · mise fictive **{row['paper_stake_usd']:.0f} $**\n"
-        f"Prix avec frais : **{effective_cost:.3f} $/part** · chance estimée : **{row['p_no_raw']:.0%}**\n"
+        f"Prix avec frais : **{effective_cost:.3f} $/part** · estimation météo expérimentale : **{row['p_no_raw']:.0%}**\n"
         f"Écart estimé : **+{row['edge_raw']:.0%}** · prix revérifié si tu cliques sur Simuler."
         f"{extra}"
     )
@@ -102,6 +103,10 @@ def format_details(row: dict) -> str:
     average_ask = row.get("average_ask", row["no_ask"])
     effective_cost = row.get("effective_cost", row["no_ask"] + 0.02)
     fee_usd = row.get("fee_usd", 0)
+    support = row.get("model_no_support") or {}
+    support_text = ("Scénarios prévoyant NON : " + ", ".join(
+        f"{'ECMWF' if 'ecmwf' in name else 'GFS' if 'gefs' in name else name}: {share:.0%}"
+        for name, share in support.items()) + ".\n") if support else ""
     return (
         f"**Détails · {city_name(row['city'])} · {row['date']}**\n"
         f"Station {row['station']} : maximum déjà observé {row['observed_max_c']:.1f} °C "
@@ -109,6 +114,7 @@ def format_details(row: dict) -> str:
         f"NO {row['market']} · meilleure offre {row['no_ask']:.3f} $ · "
         f"prix moyen pour {row['paper_stake_usd']:.0f} $ : {average_ask:.3f} $.\n"
         f"Frais simulés : {fee_usd:.3f} $ en parts · prix effectif {effective_cost:.3f} $.\n"
+        f"{support_text}"
         f"Probabilité modèle {row['p_no_raw']:.0%} · seuil du signal {scanner.MIN_MARGIN:.0%}. "
         "Prévision expérimentale, sans rentabilité démontrée. Aucun ordre réel."
     )
@@ -171,6 +177,8 @@ def format_positions(positions: list[dict]) -> str:
             f"Mise {stake:.2f} $ · entrée {cost:.3f} $/part · "
             f"si gagné **+{win:.2f} $**, sinon **−{stake:.2f} $** · [Marché]({market_url})"
         )
+        if position.get("fee_buffer_per_share") is not None:
+            lines.append("⚠️ Signal créé avec l’ancienne règle ; sa probabilité météo n’était pas validée.")
     if len(pending) > 5:
         lines.append(f"\n{len(pending) - 5} autre(s) simulation(s) en cours.")
     lines.append("\nRésultat en attente de la résolution officielle. Aucun gain n'est encore acquis.")

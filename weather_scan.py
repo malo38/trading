@@ -28,6 +28,7 @@ CAPITALS = {
 USER_AGENT = "WeatherPaperResearch/0.1 (read-only; local simulation)"
 WEATHER_TAKER_FEE_RATE = 0.05  # Polymarket weather category, charged in shares on buys
 MIN_MARGIN = 0.05  # Probability margin, exploratory until calibrated
+MIN_MODEL_SUPPORT = 0.75  # Each ensemble must independently favour No
 PAPER_STAKE = 2.0  # USD equivalent, never sent to Polymarket
 
 
@@ -186,6 +187,16 @@ def yes_probability(label: str, maxima: dict[str, list[float]], sigma: float,
     return sum(model_probs) / len(model_probs)
 
 
+def no_support_by_model(label: str, maxima: dict[str, list[float]]) -> dict[str, float]:
+    """Share of each model's members whose forecast maximum misses the Yes bracket."""
+    bounds = bracket(label)
+    if not bounds:
+        raise ValueError("Tranche indisponible")
+    low, high = bounds
+    return {name: sum(value < low or value >= high for value in members) / len(members)
+            for name, members in maxima.items() if members}
+
+
 def no_token(market: dict) -> str | None:
     try:
         outcomes = maybe_json(market.get("outcomes"))
@@ -275,6 +286,7 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
         if yes_price is None or not 0.75 <= yes_price <= 0.95:
             continue
         p_yes = yes_probability(label, maxima, sigma, observed)
+        support = no_support_by_model(label, maxima)
         fill = book_fill(token, PAPER_STAKE)
         if not fill:
             continue
@@ -289,12 +301,16 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
             "models": {name: len(members) for name, members in maxima.items()},
             "hours_to_forecast_peak": round(peak_hours, 2) if peak_hours is not None else None,
             "market_yes_price": yes_price, "p_no_raw": round(p_no, 4),
+            "model_no_support": {name: round(value, 4) for name, value in support.items()},
+            "ensemble_support_min": round(min(support.values()), 4) if support else 0,
             "no_ask": fill["best_ask"], "average_ask": round(fill["average_ask"], 5),
             "effective_cost": round(fill["effective_cost"], 5),
             "gross_shares": round(fill["gross_shares"], 8),
             "net_shares": round(fill["net_shares"], 8),
             "fee_usd": round(fill["fee_usd"], 5), "edge_raw": round(edge, 4),
-            "candidate": peak_hours is not None and 1 <= peak_hours <= 12 and edge >= MIN_MARGIN,
+            "candidate": (peak_hours is not None and 1 <= peak_hours <= 12
+                          and len(support) >= 2 and all(value >= MIN_MODEL_SUPPORT for value in support.values())
+                          and edge >= MIN_MARGIN),
             "paper_stake_usd": PAPER_STAKE,
             "scanned_at": now.isoformat(),
             "url": f"https://polymarket.com/event/{slug}",
