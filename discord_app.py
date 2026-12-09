@@ -60,6 +60,24 @@ def capacity_reason(positions: list[dict], row: dict) -> str | None:
     return None
 
 
+def recheck_reason(latest: dict | None, original: dict) -> str | None:
+    if latest is None:
+        return "Le marché ou son carnet est momentanément indisponible. Réessaie dans quelques minutes."
+    if latest["date"] != original["date"]:
+        return "La journée du marché est terminée."
+    if not latest["candidate"]:
+        peak = latest.get("hours_to_forecast_peak")
+        if peak is None or not 1 <= peak <= 12:
+            return "Le créneau météo prévu n'est plus dans la fenêtre de suivi."
+        return (f"L'écart estimé est maintenant de {latest['edge_raw']:.0%}, "
+                f"sous le seuil de {scanner.MIN_MARGIN:.0%}.")
+    return None
+
+
+def open_alerts(alerts: list[dict]) -> list[dict]:
+    return [alert for alert in alerts if alert["status"] not in {"expired", "unavailable"}]
+
+
 def format_alert(row: dict) -> str:
     return (
         f"**Signal météo à examiner · {row['city'].title()} · {row['date']}**\n"
@@ -181,11 +199,17 @@ class PaperDiscordBot(discord.Client):
                 LOG.warning("Vérification du signal : %s", error)
                 await interaction.followup.send("Prix ou météo indisponible : réessaie plus tard.", ephemeral=True)
                 return
-            if not latest or not latest["candidate"] or latest["date"] != row["date"]:
+            reason = recheck_reason(latest, row)
+            if latest is None:
+                LOG.info("Revérification sans marché analysable pour %s %s", row["city"], row["market"])
+                await interaction.followup.send(reason, ephemeral=True)
+                return
+            if reason:
+                LOG.info("Signal écarté pour %s %s : %s", row["city"], row["market"], reason)
                 alert["status"] = "expired"
                 save_alerts(self.alerts_path, alerts)
-                await interaction.message.edit(content=format_alert(row) + "\n**Signal expiré après revérification.**", view=None)
-                await interaction.followup.send("Le signal n'est plus valable ; aucune simulation créée.", ephemeral=True)
+                await interaction.message.edit(content=format_alert(row) + f"\n**Signal expiré : {reason}**", view=None)
+                await interaction.followup.send(reason + " Aucune simulation créée.", ephemeral=True)
                 return
             positions = scanner.load_positions(self.positions_path)
             reason = capacity_reason(positions, latest)
@@ -221,11 +245,12 @@ class PaperDiscordBot(discord.Client):
             rows = []
         async with self.decision_lock:
             alerts = load_alerts(self.alerts_path)
-            seen = {alert_key(a["row"]) for a in alerts}
+            active_alerts = open_alerts(alerts)
+            seen = {alert_key(a["row"]) for a in active_alerts}
             for row in sorted((r for r in rows if r["candidate"]), key=lambda r: r["edge_raw"], reverse=True):
                 if alert_key(row) in seen:
                     continue
-                same_day = [a for a in alerts if a["row"]["date"] == row["date"]]
+                same_day = [a for a in active_alerts if a["row"]["date"] == row["date"]]
                 if len(same_day) >= 3 or any(a["row"]["city"] == row["city"] for a in same_day):
                     continue
                 alert_id = secrets.token_hex(8)
@@ -235,6 +260,7 @@ class PaperDiscordBot(discord.Client):
                     LOG.warning("Alerte Discord non envoyée : %s", error)
                     break
                 alerts.append({"id": alert_id, "row": row, "message_id": message.id, "status": "pending"})
+                active_alerts.append(alerts[-1])
                 seen.add(alert_key(row))
                 save_alerts(self.alerts_path, alerts)
 
