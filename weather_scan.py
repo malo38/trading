@@ -30,7 +30,9 @@ CAPITALS = {
 }
 USER_AGENT = "WeatherPaperResearch/0.1 (read-only; local simulation)"
 WEATHER_TAKER_FEE_RATE = 0.05  # Polymarket weather category, charged in shares on buys
-MIN_MARGIN = 0.05  # Probability margin, exploratory until calibrated
+MIN_MARGIN = 0.15  # Conservative research gate, not a calibrated edge
+MAX_MODEL_GAP = 0.20
+MAX_SPREAD = 0.08
 PAPER_STAKE = 2.0  # USD equivalent, never sent to Polymarket
 
 
@@ -189,6 +191,13 @@ def yes_probability(label: str, maxima: dict[str, list[float]], sigma: float,
     return sum(model_probs) / len(model_probs)
 
 
+def model_no_probabilities(label: str, maxima: dict[str, list[float]], sigma: float,
+                           observed_floor: float) -> dict[str, float]:
+    return {name: min(1 - yes_probability(label, {name: members}, width, observed_floor)
+                      for width in (sigma, max(sigma, 2.5)))
+            for name, members in maxima.items() if len(members) >= 10}
+
+
 def no_token(market: dict) -> str | None:
     try:
         outcomes = maybe_json(market.get("outcomes"))
@@ -221,7 +230,7 @@ def weather_fee_usd(shares: float, price: float) -> float:
 def paper_fill(asks: list[dict], stake: float, min_order_size: float = 0) -> dict | None:
     """Walk visible asks; simulate a taker buy with a fixed cash budget."""
     remaining = stake
-    gross_shares = net_shares = fee_usd = 0.0
+    gross_shares = net_shares = fee_usd = gross_cost = 0.0
     best_price = None
     for level in sorted(asks, key=lambda item: float(item["price"])):
         price, size = float(level["price"]), float(level["size"])
@@ -229,24 +238,41 @@ def paper_fill(asks: list[dict], stake: float, min_order_size: float = 0) -> dic
             continue
         if best_price is None:
             best_price = price
-        shares = min(size, remaining / price)
+        unit_fee = WEATHER_TAKER_FEE_RATE * price * (1 - price)
+        shares = min(size, remaining / (price + unit_fee))
         gross_shares += shares
+        gross_cost += shares * price
         fee_usd += weather_fee_usd(shares, price)
-        net_shares += shares * (1 - WEATHER_TAKER_FEE_RATE * (1 - price))
-        remaining -= shares * price
+        net_shares += shares
+        remaining -= shares * (price + unit_fee)
         if remaining < 1e-8:
             break
     if remaining > 1e-8 or gross_shares < min_order_size or best_price is None:
         return None
-    # Buy-side taker fees are deducted from shares, not added to the cash stake.
+    # V2 fees are paid in cash; the fixed paper budget includes them.
     return {"best_ask": best_price, "gross_shares": gross_shares,
             "net_shares": net_shares, "fee_usd": fee_usd,
-            "average_ask": stake / gross_shares, "effective_cost": stake / net_shares}
+            "average_ask": gross_cost / gross_shares, "effective_cost": stake / net_shares}
 
 
 def book_fill(token: str, stake: float) -> dict | None:
     book = get_json(url("https://clob.polymarket.com/book", token_id=token))
-    return paper_fill(book.get("asks") or [], stake, float(book.get("min_order_size") or 0))
+    fill = paper_fill(book.get("asks") or [], stake, float(book.get("min_order_size") or 0))
+    if fill is None:
+        return None
+    bids = []
+    for level in book.get("bids") or []:
+        try:
+            price, size = float(level["price"]), float(level["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 < price < 1 and size > 0:
+            bids.append((price, size))
+    best_bid = max((price for price, _ in bids), default=0.0)
+    fill["best_bid"] = best_bid
+    fill["spread"] = fill["best_ask"] - best_bid
+    fill["bid_depth_shares"] = sum(size for _, size in bids)
+    return fill
 
 
 def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
@@ -278,11 +304,32 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
         if yes_price is None or not 0.75 <= yes_price <= 0.95:
             continue
         p_yes = yes_probability(label, maxima, sigma, observed)
+        model_no = model_no_probabilities(label, maxima, sigma, observed)
         fill = book_fill(token, PAPER_STAKE)
         if not fill:
             continue
         p_no = 1 - p_yes
         edge = p_no - fill["effective_cost"]
+        model_gap = max(model_no.values()) - min(model_no.values()) if len(model_no) >= 2 else None
+        conservative_no = min(model_no.values()) if model_gap is not None else None
+        quality = (model_gap is not None and model_gap <= MAX_MODEL_GAP
+                   and conservative_no >= fill["effective_cost"] + MIN_MARGIN
+                   and 0 <= fill["spread"] <= MAX_SPREAD
+                   and fill["bid_depth_shares"] >= fill["net_shares"])
+        if peak_hours is None or not 1 <= peak_hours <= 12:
+            signal_reason = "Pic prévu hors du créneau de 1 à 12 h"
+        elif model_gap is None:
+            signal_reason = "Deux ensembles météo complets requis"
+        elif model_gap > MAX_MODEL_GAP:
+            signal_reason = "Modèles météo trop en désaccord"
+        elif conservative_no < fill["effective_cost"] + MIN_MARGIN:
+            signal_reason = "Marge prudente sous 15 points"
+        elif not 0 <= fill["spread"] <= MAX_SPREAD:
+            signal_reason = "Écart achat/vente trop élevé"
+        elif fill["bid_depth_shares"] < fill["net_shares"]:
+            signal_reason = "Carnet vendeur trop peu liquide"
+        else:
+            signal_reason = "Critères vérifiés"
         results.append({
             "city": city, "date": day.isoformat(), "station": icao,
             "market": label, "market_slug": market.get("slug"), "event_slug": slug,
@@ -297,7 +344,14 @@ def analyze_city(city: str, now: datetime, sigma: float) -> list[dict]:
             "gross_shares": round(fill["gross_shares"], 8),
             "net_shares": round(fill["net_shares"], 8),
             "fee_usd": round(fill["fee_usd"], 5), "edge_raw": round(edge, 4),
-            "candidate": peak_hours is not None and 1 <= peak_hours <= 12 and edge >= MIN_MARGIN,
+            "model_no": {name: round(probability, 4) for name, probability in model_no.items()},
+            "conservative_no": round(conservative_no, 4) if conservative_no is not None else None,
+            "edge_conservative": round(conservative_no - fill["effective_cost"], 4) if conservative_no is not None else None,
+            "model_gap": round(model_gap, 4) if model_gap is not None else None,
+            "spread": round(fill["spread"], 5),
+            "bid_depth_shares": round(fill["bid_depth_shares"], 4),
+            "signal_reason": signal_reason,
+            "candidate": peak_hours is not None and 1 <= peak_hours <= 12 and quality,
             "paper_stake_usd": PAPER_STAKE,
             "scanned_at": now.isoformat(),
             "url": f"https://polymarket.com/event/{slug}",

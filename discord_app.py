@@ -68,11 +68,7 @@ def recheck_reason(latest: dict | None, original: dict) -> str | None:
     if latest["date"] != original["date"]:
         return "La journée du marché est terminée."
     if not latest["candidate"]:
-        peak = latest.get("hours_to_forecast_peak")
-        if peak is None or not 1 <= peak <= 12:
-            return "Le créneau météo prévu n'est plus dans la fenêtre de suivi."
-        return (f"L'écart estimé est maintenant de {latest['edge_raw']:.0%}, "
-                f"sous le seuil de {scanner.MIN_MARGIN:.0%}.")
+        return f"Signal écarté : {latest.get('signal_reason') or 'critères non remplis'}."
     return None
 
 
@@ -90,13 +86,20 @@ def city_name(city: str) -> str:
 
 
 def format_alert(row: dict, status: str | None = None) -> str:
-    extra = f"\n**{status}**" if status else ""
-    effective_cost = row.get("effective_cost", row.get("no_ask", 0) + 0.02)
+    extra = f"\n**État : {status}**" if status else ""
+    effective_cost = float(row.get("effective_cost", row.get("no_ask", 0)))
+    stake = float(row["paper_stake_usd"])
+    shares = float(row.get("net_shares") or stake / effective_cost)
+    conservative = row.get("conservative_no", row.get("p_no_raw"))
     return (
-        f"🌤️ **{city_name(row['city'])} · {row['date']}**\n"
-        f"**Scénario : NON à {row['market']}** · mise fictive **{row['paper_stake_usd']:.0f} $**\n"
-        f"Prix avec frais : **{effective_cost:.3f} $/part** · chance estimée : **{row['p_no_raw']:.0%}**\n"
-        f"Écart estimé : **+{row['edge_raw']:.0%}** · prix revérifié si tu cliques sur Simuler."
+        f"🌤️ **Signal météo · {city_name(row['city'])} · {row['date']}**\n"
+        f"**Idée : NON à {row['market']}** · mise fictive **{stake:.0f} $**\n"
+        f"Prix NON avec frais : **{effective_cost:.3f} $/part** · OUI affiché : **{row['market_yes_price']:.0%}**\n"
+        f"Estimation prudente des modèles pour NON : **{conservative:.0%}** "
+        f"(hypothèse non calibrée)\n"
+        f"Si NON gagne : **+{shares - stake:.2f} $** ; sinon : **−{stake:.2f} $**.\n"
+        f"Pourquoi ce signal : deux modèles proches, marge ≥ {scanner.MIN_MARGIN:.0%}, "
+        f"carnet vérifié. **Détails** montre les données."
         f"{extra}"
     )
 
@@ -105,15 +108,18 @@ def format_details(row: dict) -> str:
     average_ask = row.get("average_ask", row["no_ask"])
     effective_cost = row.get("effective_cost", row["no_ask"] + 0.02)
     fee_usd = row.get("fee_usd", 0)
+    model_no = row.get("model_no") or {}
+    models = ", ".join(f"{name} {value:.0%}" for name, value in model_no.items()) or "non disponible"
     return (
         f"**Détails · {city_name(row['city'])} · {row['date']}**\n"
         f"Station {row['station']} : maximum déjà observé {row['observed_max_c']:.1f} °C "
         f"sur {row['observations']} relevés. Pic prévu dans {row['hours_to_forecast_peak']:.1f} h.\n"
         f"NO {row['market']} · meilleure offre {row['no_ask']:.3f} $ · "
         f"prix moyen pour {row['paper_stake_usd']:.0f} $ : {average_ask:.3f} $.\n"
-        f"Frais simulés : {fee_usd:.3f} $ en parts · prix effectif {effective_cost:.3f} $.\n"
-        f"Probabilité modèle {row['p_no_raw']:.0%} · seuil du signal {scanner.MIN_MARGIN:.0%}. "
-        "Prévision expérimentale, sans rentabilité démontrée. Aucun ordre réel."
+        f"Frais simulés inclus dans la mise : {fee_usd:.3f} $ · coût effectif {effective_cost:.3f} $/part.\n"
+        f"Probabilité NON par modèle (incertitude élargie) : {models}. "
+        f"Écart achat/vente : {row.get('spread', 0):.3f} $.\n"
+        "Ces chiffres ne sont pas calibrés sur l'historique. La simulation peut perdre toute sa mise. Aucun ordre réel."
     )
 
 
@@ -130,6 +136,8 @@ def format_result(position: dict, total_pnl: float) -> str:
 
 def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     settled = [p for p in positions if p.get("status") in {"settled", "closed"}]
+    wins = sum(float(p.get("paper_pnl_usd", 0)) > 0 for p in settled)
+    losses = sum(float(p.get("paper_pnl_usd", 0)) < 0 for p in settled)
     open_count = sum(p.get("status") == "open" for p in positions)
     waiting_count = sum(p.get("status") == "awaiting_resolution" for p in positions)
     pnl = sum(float(p.get("paper_pnl_usd", 0)) for p in settled)
@@ -140,15 +148,15 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
             unique.setdefault(row.get("condition_id"), alert)
     brier = (sum((float(a["row"]["p_no_raw"]) - float(a["resolved_no"])) ** 2
                  for a in unique.values()) / len(unique)) if unique else None
-    score = f"{brier:.3f}" if brier is not None else "en attente de données"
+    score = f"{brier:.3f}" if brier is not None else "à mesurer"
     summary = (
         "📊 **Bilan météo · simulations uniquement**\n"
-        f"Positions terminées : **{len(settled)}** · négociables : **{open_count}**"
-        f" · résultat officiel attendu : **{waiting_count}**\n"
-        f"Gain/perte fictif : **{pnl:+.2f} $**\n"
-        f"Signaux résolus pour évaluer la prévision : **{len(unique)}** · score de Brier : **{score}** "
-        "(plus bas = mieux).\n"
-        "Un petit échantillon ne prouve pas une stratégie rentable."
+        f"**Résultat fictif : {pnl:+.2f} $** sur {len(settled)} position(s) terminée(s) "
+        f"({wins} gain(s), {losses} perte(s)).\n"
+        f"Encore suivies : {open_count} négociable(s), {waiting_count} en attente du résultat officiel.\n"
+        f"Prévisions vérifiées : {len(unique)} · erreur moyenne de probabilité : {score} "
+        "(0 = parfaite, 1 = très mauvaise).\n"
+        "Échantillon encore trop petit pour juger la stratégie."
     )
     recent = sorted(settled, key=lambda p: p.get("closed_at") or p.get("settled_checked_at", ""), reverse=True)[:5]
     if recent:
@@ -654,7 +662,8 @@ class PaperDiscordBot(discord.Client):
             active_alerts = open_alerts(alerts)
             seen = {alert_key(a["row"]) for a in active_alerts}
             posted = 0
-            for row in sorted((r for r in rows if r["candidate"]), key=lambda r: r["edge_raw"], reverse=True):
+            for row in sorted((r for r in rows if r["candidate"]),
+                              key=lambda r: r.get("edge_conservative") or r["edge_raw"], reverse=True):
                 if alert_key(row) in seen:
                     continue
                 same_day = [a for a in active_alerts if a["row"]["date"] == row["date"]]
