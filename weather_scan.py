@@ -323,10 +323,21 @@ def save_positions(path: Path, positions: list[dict]):
     temporary.replace(path)
 
 
+def binary_payouts(state: dict | None) -> list[float] | None:
+    """The Data API reports settlement payouts in micro-USDC per share."""
+    if not state or state.get("status") != "resolved" or not state.get("resolved_at"):
+        return None
+    try:
+        payouts = [float(value) / 1_000_000 for value in state["payouts"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return payouts if len(payouts) == 2 and sorted(payouts) == [0.0, 1.0] else None
+
+
 def resolve_positions(positions: list[dict]):
     by_condition = {}
     for position in positions:
-        if position["status"] != "open":
+        if position["status"] not in {"open", "awaiting_resolution"}:
             continue
         condition = position.get("condition_id")
         if not condition:
@@ -339,17 +350,12 @@ def resolve_positions(positions: list[dict]):
                 print(f"Résolution {condition}: {error}", file=sys.stderr)
                 by_condition[condition] = None
         state = by_condition[condition]
-        if not state or not state.get("resolved_at"):
-            continue
-        payouts = state.get("payouts")
-        if not isinstance(payouts, list) or len(payouts) != 2:
+        payouts = binary_payouts(state)
+        if payouts is None:
             continue
         try:
-            binary_payouts = [float(p) for p in payouts]
-            no_result = binary_payouts[position["no_outcome_index"]]
+            no_result = payouts[position["no_outcome_index"]]
         except (KeyError, ValueError, TypeError, IndexError):
-            continue
-        if sorted(binary_payouts) != [0.0, 1.0]:
             continue
         position["status"] = "settled"
         position["no_won"] = bool(no_result)
@@ -376,20 +382,41 @@ def resolve_alerts(alerts: list[dict]):
                 print(f"Résolution {condition}: {error}", file=sys.stderr)
                 by_condition[condition] = None
         state = by_condition[condition]
-        if not state or not state.get("resolved_at"):
+        payouts = binary_payouts(state)
+        if payouts is None:
             continue
         try:
-            payouts = [float(p) for p in state["payouts"]]
             no_result = payouts[index]
         except (KeyError, ValueError, TypeError, IndexError):
-            continue
-        if len(payouts) != 2 or sorted(payouts) != [0.0, 1.0]:
             continue
         alert["resolved_no"] = bool(no_result)
         alert["resolved_at"] = state["resolved_at"]
         if row.get("net_shares") and row.get("paper_stake_usd"):
             alert["paper_pnl_if_taken"] = round(
                 float(row["net_shares"]) * no_result - float(row["paper_stake_usd"]), 4)
+
+
+def mark_ended_positions(positions: list[dict]):
+    """Keep ended markets out of the sellable list while official settlement is pending."""
+    events = {}
+    for position in positions:
+        if position.get("status") != "open" or not position.get("event_slug"):
+            continue
+        slug = position["event_slug"]
+        if slug not in events:
+            try:
+                events[slug] = get_json(f"https://gamma-api.polymarket.com/events/slug/{slug}")
+            except (urllib.error.URLError, TimeoutError, ValueError) as error:
+                print(f"État du marché {slug}: {error}", file=sys.stderr)
+                events[slug] = None
+        event = events[slug]
+        if not event:
+            continue
+        market = next((m for m in event.get("markets") or []
+                       if m.get("conditionId") == position.get("condition_id")), None)
+        if market and (market.get("closed") or market.get("ended")):
+            position["status"] = "awaiting_resolution"
+            position["ended_checked_at"] = datetime.now(timezone.utc).isoformat()
 
 
 def run_once(cities: list[str], sigma: float, data_dir: Path, report: dict | None = None):

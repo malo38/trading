@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,6 +131,7 @@ def format_result(position: dict, total_pnl: float) -> str:
 def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     settled = [p for p in positions if p.get("status") in {"settled", "closed"}]
     open_count = sum(p.get("status") == "open" for p in positions)
+    waiting_count = sum(p.get("status") == "awaiting_resolution" for p in positions)
     pnl = sum(float(p.get("paper_pnl_usd", 0)) for p in settled)
     unique = {}
     for alert in alerts:
@@ -141,7 +143,8 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
     score = f"{brier:.3f}" if brier is not None else "en attente de données"
     summary = (
         "📊 **Bilan météo · simulations uniquement**\n"
-        f"Positions terminées : **{len(settled)}** · en cours : **{open_count}**\n"
+        f"Positions terminées : **{len(settled)}** · négociables : **{open_count}**"
+        f" · résultat officiel attendu : **{waiting_count}**\n"
         f"Gain/perte fictif : **{pnl:+.2f} $**\n"
         f"Signaux résolus pour évaluer la prévision : **{len(unique)}** · score de Brier : **{score}** "
         "(plus bas = mieux).\n"
@@ -160,13 +163,13 @@ def format_bilan(positions: list[dict], alerts: list[dict]) -> str:
 
 def format_positions(positions: list[dict]) -> str:
     pending = sorted(
-        (p for p in positions if p.get("status") == "open"),
+        (p for p in positions if p.get("status") in {"open", "awaiting_resolution"}),
         key=lambda p: p.get("accepted_at", ""), reverse=True,
     )
     if not pending:
         return "📭 **Aucune simulation en cours.** Les résultats sont dans le salon bilan."
     total_stake = sum(float(p["stake_usd"]) for p in pending)
-    lines = [f"📋 **{len(pending)} simulation(s) en cours** · mises fictives : **{total_stake:.2f} $**"]
+    lines = [f"📋 **{len(pending)} simulation(s) sans résultat officiel** · mises fictives : **{total_stake:.2f} $**"]
     for position in pending[:5]:
         stake = float(position["stake_usd"])
         shares = float(position["shares"])
@@ -182,6 +185,9 @@ def format_positions(positions: list[dict]) -> str:
             f"Mise {stake:.2f} $ · entrée {cost:.3f} $/part · "
             f"si gagné **+{win:.2f} $**, sinon **−{stake:.2f} $** · [Marché]({market_url})"
         )
+        if position["status"] == "awaiting_resolution":
+            lines.append("Marché terminé · résolution officielle en attente. Vente fictive indisponible.")
+            continue
         quote = position.get("exit_quote") or {}
         if quote.get("available"):
             stamp = int(datetime.fromisoformat(quote["quoted_at"]).timestamp())
@@ -418,7 +424,10 @@ class PaperDiscordBot(discord.Client):
             try:
                 position["exit_quote"] = await asyncio.to_thread(quote_exit, position, token)
             except Exception as error:
-                LOG.warning("Prix de sortie %s : %s", position.get("city"), error)
+                if isinstance(error, urllib.error.HTTPError) and error.code == 404:
+                    LOG.info("Carnet fermé ou indisponible pour %s", position.get("city"))
+                else:
+                    LOG.warning("Prix de sortie %s : %s", position.get("city"), error)
                 position["exit_quote"] = {"available": False}
 
     async def preview_close(self, interaction: discord.Interaction, alert_id: str):
@@ -428,9 +437,13 @@ class PaperDiscordBot(discord.Client):
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.decision_lock:
             positions = scanner.load_positions(self.positions_path)
+            await asyncio.to_thread(scanner.resolve_positions, positions)
+            await asyncio.to_thread(scanner.mark_ended_positions, positions)
+            scanner.save_positions(self.positions_path, positions)
             position = next((p for p in positions if p.get("alert_id") == alert_id and p.get("status") == "open"), None)
             if not position:
-                await interaction.followup.send("Cette position n'est plus ouverte.", ephemeral=True)
+                await self.update_dashboards(positions, load_alerts(self.alerts_path))
+                await interaction.followup.send("Le marché est terminé ou la position est déjà réglée. Voir le bilan.", ephemeral=True)
                 return
             alerts = load_alerts(self.alerts_path)
             token = self.token_for_position(position, alerts)
@@ -463,9 +476,13 @@ class PaperDiscordBot(discord.Client):
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.decision_lock:
             positions = scanner.load_positions(self.positions_path)
+            await asyncio.to_thread(scanner.resolve_positions, positions)
+            await asyncio.to_thread(scanner.mark_ended_positions, positions)
+            scanner.save_positions(self.positions_path, positions)
             position = next((p for p in positions if p.get("alert_id") == alert_id and p.get("status") == "open"), None)
             if not position:
-                await interaction.followup.send("Cette position n'est plus ouverte.", ephemeral=True)
+                await self.update_dashboards(positions, load_alerts(self.alerts_path))
+                await interaction.followup.send("Le marché est terminé ou la position est déjà réglée. Voir le bilan.", ephemeral=True)
                 return
             alerts = load_alerts(self.alerts_path)
             token = self.token_for_position(position, alerts)
@@ -502,7 +519,8 @@ class PaperDiscordBot(discord.Client):
                 f"🔒 Position clôturée **en simulation** : {quote['proceeds_usd']:.2f} $ récupérés, "
                 f"**{quote['pnl_usd']:+.2f} $**. Aucun ordre réel envoyé.", ephemeral=True)
 
-    async def update_status(self, errors: list[str], reason: str | None = None):
+    async def update_status(self, errors: list[str], reason: str | None = None,
+                            scan_summary: str | None = None):
         if self.status_channel_id is None:
             return
         stamp = int(datetime.now(timezone.utc).timestamp())
@@ -515,6 +533,8 @@ class PaperDiscordBot(discord.Client):
         details = f"\nProblème : {reason}" if reason else ""
         if errors:
             details += f"\nVilles non vérifiées : {', '.join(errors)}"
+        if scan_summary:
+            details += f"\n{scan_summary}"
         content = (f"{state}\nDernier contrôle : <t:{stamp}:F> (<t:{stamp}:R>)"
                    f"\nScan prévu toutes les 30 min · {len(self.cities)} villes suivies."
                    f"{details}\nSi le dernier contrôle date de plus de 45 min, le bot peut être arrêté.")
@@ -631,6 +651,7 @@ class PaperDiscordBot(discord.Client):
             alerts = load_alerts(self.alerts_path)
             active_alerts = open_alerts(alerts)
             seen = {alert_key(a["row"]) for a in active_alerts}
+            posted = 0
             for row in sorted((r for r in rows if r["candidate"]), key=lambda r: r["edge_raw"], reverse=True):
                 if alert_key(row) in seen:
                     continue
@@ -648,9 +669,21 @@ class PaperDiscordBot(discord.Client):
                 active_alerts.append(alerts[-1])
                 seen.add(alert_key(row))
                 save_alerts(self.alerts_path, alerts)
+                posted += 1
+
+            if not scan_report.get("errors") or rows:
+                summary = (f"Dernier scan : {len(rows)} tranches analysables, "
+                           f"{sum(bool(r['candidate']) for r in rows)} signaux, "
+                           f"{posted} nouvelle(s) proposition(s).")
+                if not rows:
+                    summary += " Aucun marché n'a satisfait tous les critères de lecture."
+                elif not posted and any(r["candidate"] for r in rows):
+                    summary += " Signaux déjà proposés ou limite de 3 propositions par date atteinte."
+                await self.update_status(scan_report.get("errors", []), scan_summary=summary)
 
             positions = scanner.load_positions(self.positions_path)
             await asyncio.to_thread(scanner.resolve_positions, positions)
+            await asyncio.to_thread(scanner.mark_ended_positions, positions)
             if positions:
                 scanner.save_positions(self.positions_path, positions)
             await asyncio.to_thread(scanner.resolve_alerts, alerts)
@@ -665,11 +698,15 @@ class PaperDiscordBot(discord.Client):
     async def position_monitor(self):
         async with self.decision_lock:
             positions = scanner.load_positions(self.positions_path)
-            if not any(p.get("status") == "open" for p in positions):
+            if not any(p.get("status") in {"open", "awaiting_resolution"} for p in positions):
                 return
             alerts = load_alerts(self.alerts_path)
+            await asyncio.to_thread(scanner.resolve_positions, positions)
+            await asyncio.to_thread(scanner.mark_ended_positions, positions)
+            await asyncio.to_thread(scanner.resolve_alerts, alerts)
             await self.refresh_quotes(positions, alerts)
             scanner.save_positions(self.positions_path, positions)
+            save_alerts(self.alerts_path, alerts)
             await self.update_dashboards(positions, alerts)
 
     @monitor.before_loop
