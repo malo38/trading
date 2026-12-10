@@ -198,7 +198,7 @@ def format_positions(positions: list[dict]) -> str:
                 f"**{quote['pnl_usd']:+.2f} $** net (frais estimés inclus) · <t:{stamp}:R>"
             )
         else:
-            lines.append("Prix de clôture indisponible : carnet ou liquidité insuffisante.")
+            lines.append("Vente fictive impossible actuellement : aucun acheteur pour toute la position, ou carnet indisponible.")
     if len(pending) > 5:
         lines.append(f"\n{len(pending) - 5} autre(s) simulation(s) en cours.")
     lines.append("\nRésultat en attente de la résolution officielle. Aucun gain n'est encore acquis.")
@@ -350,7 +350,8 @@ class PaperDiscordBot(discord.Client):
                 self.add_view(DecisionView(self, alert["id"], alert["row"].get("url")), message_id=alert["message_id"])
         if self.positions_message_path.exists():
             saved = json.loads(self.positions_message_path.read_text(encoding="utf-8"))
-            pending = [p for p in scanner.load_positions(self.positions_path) if p.get("status") == "open"]
+            pending = [p for p in scanner.load_positions(self.positions_path)
+                       if p.get("status") == "open" and (p.get("exit_quote") or {}).get("available")]
             if saved.get("message_id") and pending:
                 self.add_view(ClosePositionView(self, pending), message_id=saved["message_id"])
         @self.tree.command(name="bilan", description="Bilan des simulations météo")
@@ -395,7 +396,8 @@ class PaperDiscordBot(discord.Client):
             LOG.warning("Salon %s non mis à jour : %s", label, error)
 
     async def update_dashboards(self, positions: list[dict], alerts: list[dict]):
-        pending = sorted((p for p in positions if p.get("status") == "open"),
+        pending = sorted((p for p in positions if p.get("status") == "open"
+                          and (p.get("exit_quote") or {}).get("available")),
                          key=lambda p: p.get("accepted_at", ""), reverse=True)
         await self.upsert_dashboard(self.positions_channel_id, self.positions_message_path,
                                     format_positions(positions), "positions",
