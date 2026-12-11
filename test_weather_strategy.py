@@ -5,7 +5,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from weather_strategy import (CITIES, eliminated_markets, in_window, parse_reports,
-                              quote_no, rounded_celsius, settled_no, upper_bound)
+                              mark_no, quote_no, rounded_celsius, settled_no, upper_bound)
 
 
 class WeatherStrategyTests(unittest.TestCase):
@@ -55,6 +55,17 @@ class WeatherStrategyTests(unittest.TestCase):
         self.assertIsNone(settled_no(market))
         market['resolutionStatus'] = 'resolved'
         self.assertTrue(settled_no(market))
+
+    def test_exit_mark_requires_bid_depth(self):
+        token = '456'
+        book = {'asset_id': token,
+                'timestamp': str(int(datetime.now(timezone.utc).timestamp() * 1000)),
+                'bids': [{'price': '0.97', 'size': '3'}, {'price': '0.96', 'size': '2'}]}
+        with patch('weather_strategy.get_json', return_value=book):
+            self.assertIsNone(mark_no(None, token, Decimal('6')))
+            mark = mark_no(None, token, Decimal('5'))
+        self.assertEqual(mark['bid'], Decimal('0.97'))
+        self.assertLess(mark['proceeds_usdc'], Decimal('4.83'))
 
 
 if __name__ == '__main__':

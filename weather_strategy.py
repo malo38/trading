@@ -218,6 +218,29 @@ def quote_no(session: requests.Session, token: str, budget_usdc: Decimal) -> dic
             "payout_usdc": shares - fee, "average_price": cost / shares, "levels": levels}
 
 
+def mark_no(session: requests.Session, token: str, shares: Decimal) -> dict | None:
+    """Estimate what an immediate sale could receive from current bids."""
+    book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
+    if str(book.get("asset_id")) != token:
+        raise ValueError("Carnet associé à un autre jeton")
+    timestamp = datetime.fromtimestamp(int(book.get("timestamp", 0)) / 1000, tz=timezone.utc)
+    if abs((datetime.now(timezone.utc) - timestamp).total_seconds()) > 90:
+        return None
+    bids = sorted(((Decimal(str(x["price"])), Decimal(str(x["size"])))
+                   for x in book.get("bids", []) if Decimal(str(x["size"])) > 0), reverse=True)
+    left = shares
+    proceeds = Decimal(0)
+    for price, size in bids:
+        take = min(left, size)
+        proceeds += take * price - take * FEE_RATE * price * (1 - price)
+        left -= take
+        if left <= Decimal("0.000001"):
+            break
+    if left > Decimal("0.000001"):
+        return None
+    return {"bid": bids[0][0], "proceeds_usdc": proceeds}
+
+
 def settled_no(market: dict) -> bool | None:
     if market.get("resolutionStatus") != "resolved" or not market.get("closed"):
         return None

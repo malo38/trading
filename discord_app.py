@@ -14,7 +14,7 @@ import discord
 import requests
 
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_json,
-                              get_text, in_window, market_date, parse_reports, quote_no,
+                              get_text, in_window, mark_no, market_date, parse_reports, quote_no,
                               rounded_celsius, settled_no, verified_source)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -106,12 +106,14 @@ def position_text(position: dict, current: dict | None = None) -> str:
     state = position["state"]
     title = f"📍 **{position['city']} · {position['day']} · NON « {position['market_title']} »**"
     if state == "open":
-        extra = "Cotation actuelle indisponible : position fictive maintenue."
+        extra = "Prix de sortie indisponible : carnet insuffisant pour vendre toutes les parts."
         if current:
-            q = current["quote"]
-            value = (q["payout_usdc"] - q["cost_usdc"]) / dec(position["fx_rate"])
-            extra = (f"Meilleur prix demandé pour racheter NON : {q['average_price']:.3f}. "
-                     f"Gain théorique à l'échéance au prix actuel : {value:.2f} €.")
+            proceeds_eur = current["proceeds_usdc"] / dec(position["fx_rate"])
+            pnl_eur = proceeds_eur - dec(position["stake_eur"])
+            extra = (f"Meilleure offre d'achat NON : {current['bid']:.3f} "
+                     f"({current['bid'] * 100:.1f} %). "
+                     f"Valeur de sortie estimée : {proceeds_eur:.2f} € "
+                     f"({pnl_eur:+.2f} € depuis l'entrée, frais estimés inclus).")
         return (f"{title}\nEn cours · mise {dec(position['stake_eur']):.2f} € · entrée "
                 f"{dec(position['entry_price']):.3f} · {extra}\n"
                 f"[Marché](https://polymarket.com/event/{position['event_slug']})")
@@ -184,6 +186,20 @@ def settle_sync(data: dict) -> list[dict]:
     return settled
 
 
+def marks_sync(data: dict) -> dict[str, dict | None]:
+    session = requests.Session()
+    marks = {}
+    for position in data["positions"]:
+        if position["state"] != "open":
+            continue
+        try:
+            marks[position["market_id"]] = mark_no(session, position["no_token"], dec(position["shares"]))
+        except Exception:
+            LOG.exception("Cotation %s", position["market_id"])
+            marks[position["market_id"]] = None
+    return marks
+
+
 class WeatherBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
@@ -252,6 +268,17 @@ class WeatherBot(discord.Client):
                         sent = await (await self.channel("positions")).send(position_text(p))
                         p["message_id"] = sent.id
                         save_ledger(self.ledger)
+                    marks = await asyncio.to_thread(marks_sync, self.ledger)
+                    for p in self.ledger["positions"]:
+                        if p["state"] != "open" or not p.get("message_id"):
+                            continue
+                        try:
+                            message = await (await self.channel("positions")).fetch_message(p["message_id"])
+                            new_text = position_text(p, marks.get(p["market_id"]))
+                            if message.content != new_text:
+                                await message.edit(content=new_text)
+                        except discord.NotFound:
+                            p["message_id"] = None
                     self.ledger["last_scan"] = now.isoformat()
                     self.ledger["last_error"] = "; ".join(errors) if errors else None
                     save_ledger(self.ledger)
