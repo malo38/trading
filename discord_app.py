@@ -212,7 +212,7 @@ class WeatherBot(discord.Client):
         for channel in CHANNELS.values():
             await self.fetch_channel(channel)
         if self.task is None or self.task.done():
-            self.task = asyncio.create_task(self.loop())
+            self.task = asyncio.create_task(self.scan_loop())
 
     async def channel(self, name):
         return self.get_channel(CHANNELS[name]) or await self.fetch_channel(CHANNELS[name])
@@ -239,7 +239,7 @@ class WeatherBot(discord.Client):
         data["status_message_id"] = sent.id
         save_ledger(data)
 
-    async def loop(self):
+    async def scan_loop(self):
         while not self.is_closed():
             now = datetime.now(timezone.utc)
             async with self.lock:
