@@ -1,26 +1,18 @@
-# Alertes météo Polymarket
+# Alertes Polymarket : météo et traders
 
-Bot Discord de lecture seule : il repère les marchés de température maximale quotidienne dont une case est déjà dépassée par un relevé METAR ordinaire publié. Il indique quand examiner `NON` et donne un prix indicatif tiré du carnet. Il ne passe aucun ordre, ne crée aucune simulation et ne suit aucune position.
+Le service Discord reste en lecture seule : aucun ordre réel ni simulation.
 
-## Fonctionnement
+## Météo : cotes OUI/NON de 80 % à 99 %
 
-- Villes : Tokyo (RJTT), Séoul (RKSI), Shanghai (ZSPD), Paris (LFPB), Londres (EGLC), Madrid (LEMD).
-- Scan toutes les 2 minutes, de 12 h à 13 h 40 pour les villes asiatiques et de 19 h à 22 h pour les villes européennes, heure de Paris.
-- Lit les règles et la source de résolution de l'événement Polymarket, puis les METAR ordinaires de la station désignée. Exclut les SPECI, utilise la température en dixièmes dans la remarque `T` quand elle existe et applique l'arrondi du marché.
-- Vérifie que le marché accepte encore les ordres et que le carnet `NON` contient une offre récente suffisante. Le prix moyen est illustré pour un ordre hypothétique de 5 USDC, uniquement pour situer le niveau du marché.
-- Envoie au plus une alerte par ville et par date. L'historique des alertes et l'identifiant du message de statut sont conservés dans `DATA_DIR/weather_alerts.json`.
+Toutes les deux minutes, le bot découvre dans la catégorie météo Polymarket les événements actifs de température maximale quotidienne, quelle que soit la ville. Il lit pour chaque case les prix d'achat OUI et NON sur le CLOB et retient les prix compris entre 0,80 et 0,99 inclus. Le pourcentage affiché est une **cote achetable observée**, pas une prévision météorologique ni une probabilité validée par le bot. Cette version ne lit plus les METAR et ne compare pas les cotes à un modèle météo.
 
-Le relevé ou le carnet peuvent être corrigés ou changer après une alerte. L'utilisateur vérifie la source et le prix au moment de sa décision.
+Au premier passage, `signaux-meteo` reçoit un récapitulatif du nombre de cases dans la plage et jusqu'à huit exemples lisibles. Ensuite, le salon reçoit une alerte quand une cote entre dans la plage ; un retour répété est limité à une alerte par case toutes les 30 minutes. `statut-meteo` donne le dernier scan et les nombres d'événements et de cotes suivis. `strategie-meteo` explique ces règles. Le volume Railway conserve l'état dans `DATA_DIR/weather_odds.json`.
 
-## Discord
-
-- `signaux-meteo` : alerte avec relevé, raison et lien du marché.
-- `statut-meteo` : état du bot et dernier scan.
-- `strategie-meteo` : explication de la méthode.
+Les prix peuvent bouger avant la lecture du message ; il faut revérifier le marché et son carnet. Les marchés fermés ou sans ordre accepté sont exclus. Les anciens salons de positions et bilan ne sont plus alimentés.
 
 ## Railway
 
-Commande de démarrage : `python discord_app.py`. Variables nécessaires : `DISCORD_TOKEN`, `DISCORD_SIGNALS_CHANNEL_ID`, `DISCORD_STATUS_CHANNEL_ID`, `DATA_DIR=/data`. Un volume monté sur `/data` conserve l'historique des alertes.
+Commande de démarrage : `python discord_app.py`. Variables nécessaires : `DISCORD_TOKEN`, `DISCORD_SIGNALS_CHANNEL_ID`, `DISCORD_STATUS_CHANNEL_ID`, `DATA_DIR=/data`. `DISCORD_STRATEGY_CHANNEL_ID` est facultatif si le salon stratégie actuel est conservé.
 
 ## Vérification locale
 
