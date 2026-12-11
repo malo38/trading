@@ -295,22 +295,29 @@ def scan(api_key: str | None, now: datetime | None = None,
     now = now or datetime.now(timezone.utc)
     events = nba_events(now)
     results = {"thresholds": [], "nba_odds": []}
-    report = {"events": len(events), "errors": []}
+    report = {"events": len(events), "errors": [], "external_games": 0,
+              "matched_games": 0, "fresh_consensus": 0, "total_markets": 0}
     games = []
     if scan_odds is False:
         pass
     elif api_key:
         try:
             games = odds_games(api_key)
+            report["external_games"] = len(games)
         except Exception as error:
             report["errors"].append(f"Cotes externes : {error}")
     else:
         report["errors"].append("ODDS_API_KEY manquante")
     for event in events:
         if scan_odds is not True:
+            report["total_markets"] += sum(total_market(market) is not None
+                                            for market in event.get("markets") or [])
             results["thresholds"].extend(threshold_candidates(event))
         game = matching_odds(event, games) if games else None
         if game:
+            report["matched_games"] += 1
+            if bookmaker_consensus(game, now):
+                report["fresh_consensus"] += 1
             results["nba_odds"].extend(moneyline_candidates(event, game, now))
     report["signals"] = {key: len(rows) for key, rows in results.items()}
     return results, report

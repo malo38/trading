@@ -247,6 +247,13 @@ class StrategyManager:
             LOG.warning("Scan %s : %s", strategy, error)
             await self.dashboard(strategy, "status", f"🔴 **Scan {NAMES[strategy]} indisponible** · {error}")
             return
+        if report["errors"]:
+            await self.dashboard(strategy, "status",
+                                 f"🔴 **Scan {NAMES[strategy]} incomplet**\n"
+                                 + "\n".join(report["errors"])
+                                 + "\nAucune nouvelle simulation créée ; les positions existantes restent suivies.")
+            await self.update_strategy(strategy)
+            return
         async with self.lock:
             positions_path = self.path(strategy, "positions")
             positions = load(positions_path)
@@ -268,12 +275,18 @@ class StrategyManager:
                 save(positions_path, positions)
                 seen.add(row["key"])
                 posted += 1
+            if strategy == "thresholds":
+                detail = f"{report['total_markets']} lignes de total compatibles"
+            else:
+                detail = (f"{report['external_games']} match(s) dans l'API de cotes · "
+                          f"{report['matched_games']} correspondance(s) · "
+                          f"{report['fresh_consensus']} consensus récent(s)")
             await self.dashboard(strategy, "status",
                                  f"🟢 **{NAMES[strategy]} actif**\nDernier contrôle : "
-                                 f"<t:{int(datetime.now(timezone.utc).timestamp())}:R> · "
-                                 f"{report['events']} matchs examinés · {len(rows[strategy])} signal(s) · "
-                                 f"{posted} simulation(s) créée(s)."
-                                 + (f"\nProblèmes : {', '.join(report['errors'])}" if report["errors"] else ""))
+                                 f"<t:{int(datetime.now(timezone.utc).timestamp())}:R>\n"
+                                 f"{report['events']} match(s) Polymarket examiné(s) · {detail}.\n"
+                                 f"{len(rows[strategy])} signal(s) retenu(s) · "
+                                 f"{posted} nouvelle(s) simulation(s) fictive(s).")
             await self.update_strategy(strategy, positions)
 
     async def update_strategy(self, strategy: str, positions: list[dict] | None = None):
