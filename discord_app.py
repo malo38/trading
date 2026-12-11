@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 import weather_scan as scanner
+import strategy_app
 
 
 LOG = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def format_alert(row: dict, status: str | None = None) -> str:
         f"(hypothèse non calibrée)\n"
         f"Si NON gagne : **+{shares - stake:.2f} $** ; sinon : **−{stake:.2f} $**.\n"
         f"Pourquoi ce signal : deux modèles proches, marge ≥ {scanner.MIN_MARGIN:.0%}, "
-        f"carnet vérifié. **Détails** montre les données."
+        f"carnet vérifié. [Voir le marché]({row['url']})."
         f"{extra}"
     )
 
@@ -344,6 +345,7 @@ class PaperDiscordBot(discord.Client):
         self.positions_message_path = data_dir / "positions_message.json"
         self.bilan_message_path = data_dir / "bilan_message.json"
         self.decision_lock = asyncio.Lock()
+        self.strategy_manager = strategy_app.StrategyManager(self, data_dir)
 
     async def setup_hook(self):
         if self.owner_id is None:
@@ -353,9 +355,7 @@ class PaperDiscordBot(discord.Client):
             self.owner_id = owner.id
         if self.channel_id is None:
             await self.channel()
-        for alert in load_alerts(self.alerts_path):
-            if alert["status"] == "pending":
-                self.add_view(DecisionView(self, alert["id"], alert["row"].get("url")), message_id=alert["message_id"])
+        # New weather signals are recorded automatically; old decision views are retired.
         if self.positions_message_path.exists():
             saved = json.loads(self.positions_message_path.read_text(encoding="utf-8"))
             pending = [p for p in scanner.load_positions(self.positions_path)
@@ -383,6 +383,7 @@ class PaperDiscordBot(discord.Client):
         await self.tree.sync()  # Removes the former bot's global trading commands.
         self.monitor.start()
         self.position_monitor.start()
+        self.strategy_manager.start()
 
     async def upsert_dashboard(self, channel_id: int | None, path: Path, content: str, label: str,
                                view: discord.ui.View | None = None):
@@ -659,6 +660,15 @@ class PaperDiscordBot(discord.Client):
             await self.update_status(scan_report.get("errors", []))
         async with self.decision_lock:
             alerts = load_alerts(self.alerts_path)
+            for alert in alerts:
+                if alert.get("status") == "pending":
+                    alert["status"] = "expired"
+                    try:
+                        old = await channel.fetch_message(alert["message_id"])
+                        await old.edit(content=format_alert(alert["row"], "Ancienne proposition expirée"), view=None)
+                    except (discord.DiscordException, KeyError):
+                        pass
+            save_alerts(self.alerts_path, alerts)
             active_alerts = open_alerts(alerts)
             seen = {alert_key(a["row"]) for a in active_alerts}
             posted = 0
@@ -666,17 +676,22 @@ class PaperDiscordBot(discord.Client):
                               key=lambda r: r.get("edge_conservative") or r["edge_raw"], reverse=True):
                 if alert_key(row) in seen:
                     continue
-                same_day = [a for a in active_alerts if a["row"]["date"] == row["date"]]
-                if len(same_day) >= 3 or any(a["row"]["city"] == row["city"] for a in same_day):
+                positions = scanner.load_positions(self.positions_path)
+                if capacity_reason(positions, row):
                     continue
                 alert_id = secrets.token_hex(8)
+                position = make_position(row, alert_id, datetime.now(timezone.utc))
                 try:
-                    message = await channel.send(format_alert(row), view=DecisionView(self, alert_id, row.get("url")), suppress_embeds=True)
+                    message = await channel.send(
+                        format_alert(row, "Simulation fictive ouverte automatiquement") + "\n" + format_details(row),
+                        suppress_embeds=True)
                 except discord.DiscordException as error:
                     LOG.warning("Alerte Discord non envoyée : %s", error)
                     await self.update_status([], "Envoi des alertes impossible")
                     break
-                alerts.append({"id": alert_id, "row": row, "message_id": message.id, "status": "pending"})
+                positions.append(position)
+                scanner.save_positions(self.positions_path, positions)
+                alerts.append({"id": alert_id, "row": row, "message_id": message.id, "status": "accepted"})
                 active_alerts.append(alerts[-1])
                 seen.add(alert_key(row))
                 save_alerts(self.alerts_path, alerts)
@@ -685,11 +700,11 @@ class PaperDiscordBot(discord.Client):
             if not scan_report.get("errors") or rows:
                 summary = (f"Dernier scan : {len(rows)} tranches analysables, "
                            f"{sum(bool(r['candidate']) for r in rows)} signaux, "
-                           f"{posted} nouvelle(s) proposition(s).")
+                           f"{posted} nouvelle(s) simulation(s) fictive(s).")
                 if not rows:
-                    summary += " Aucun marché n'a satisfait tous les critères de lecture."
+                    summary += " Aucun marché analysable dans la fenêtre de prix actuelle."
                 elif not posted and any(r["candidate"] for r in rows):
-                    summary += " Signaux déjà proposés ou limite de 3 propositions par date atteinte."
+                    summary += " Signaux déjà suivis ou limite de 3 simulations par date atteinte."
                 await self.update_status(scan_report.get("errors", []), scan_summary=summary)
 
             positions = scanner.load_positions(self.positions_path)
