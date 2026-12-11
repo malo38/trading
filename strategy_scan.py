@@ -99,7 +99,10 @@ def book_for(token: str, condition: str) -> dict | None:
 
 def nba_events(now: datetime) -> list[dict]:
     events = weather.get_json(weather.url("https://gamma-api.polymarket.com/events",
-                                          series_id=NBA_SERIES_ID, active="true", closed="false", limit=100))
+                                          series_id=NBA_SERIES_ID, closed="false", version="v2",
+                                          start_time_min=(now + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                          start_time_max=(now + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                          limit=20))
     if not isinstance(events, list):
         raise ValueError("Liste des matchs NBA indisponible")
     selected = []
