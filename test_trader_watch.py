@@ -1,0 +1,70 @@
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from trader_watch import group_buys, recent_buys, select_traders
+
+
+A = '0x' + 'a' * 40
+B = '0x' + 'b' * 40
+
+
+class FakeResponse:
+    def __init__(self, value):
+        self.value = value
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.value
+
+
+class FakeSession:
+    def __init__(self, pages):
+        self.pages = iter(pages)
+
+    def get(self, *args, **kwargs):
+        return FakeResponse(next(self.pages))
+
+
+class TraderWatchTests(unittest.TestCase):
+    def test_select_requires_two_profitable_periods_and_volume(self):
+        month = [{'user_id': A, 'user_name': 'A', 'pnl': 3000, 'volume': 60000, 'rank': 3},
+                 {'user_id': B, 'user_name': 'B', 'pnl': 8000, 'volume': 0, 'rank': 1}]
+        week = [{'user_id': A, 'pnl': 100}, {'user_id': B, 'pnl': 1000}]
+        self.assertEqual([x['address'] for x in select_traders(month, week)], [A])
+
+    def test_recent_buys_ignores_old_activity_and_sells(self):
+        since = datetime.fromtimestamp(1000, timezone.utc)
+        base = {'proxy_wallet': A, 'condition_id': '0x1', 'token_id': '123',
+                'transaction_hash': '0xabc', 'type': 'TRADE', 'side': 'BUY',
+                'usdc_size': 20, 'price': .4, 'event_slug': 'event',
+                'outcome': 'Yes', 'title': 'Test'}
+        pages = [{'data': [{**base, 'timestamp': 1200},
+                           {**base, 'timestamp': 900, 'transaction_hash': '0xdef'},
+                           {**base, 'timestamp': 1100, 'side': 'SELL'}],
+                  'pagination': {'next_cursor': None}}]
+        result = recent_buys(FakeSession(pages), {'address': A}, since)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['cost'], Decimal(20))
+
+    def test_groups_fills_of_same_bet(self):
+        trader = {'address': A}
+        start = datetime.fromtimestamp(1200, timezone.utc)
+        buys = [{'trader': trader, 'condition_id': '0x1', 'outcome': 'Yes',
+                 'cost': Decimal(10), 'price': Decimal('.5'), 'time': start,
+                 'key': 'one'},
+                {'trader': trader, 'condition_id': '0x1', 'outcome': 'Yes',
+                 'cost': Decimal(20), 'price': Decimal('.4'), 'time': start,
+                 'key': 'two'}]
+        result = group_buys(buys)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['cost'], Decimal(30))
+        self.assertEqual(result[0]['fills'], 2)
+        self.assertEqual(result[0]['price'], Decimal(30) / Decimal(70))
+        self.assertEqual(result[0]['keys'], ['one', 'two'])
+
+
+if __name__ == '__main__':
+    unittest.main()

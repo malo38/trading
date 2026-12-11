@@ -13,6 +13,8 @@ from pathlib import Path
 import discord
 import requests
 
+from trader_discord import TraderMonitor
+
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
                               in_window, market_date, parse_reports, quote_no,
                               rounded_celsius, verified_source)
@@ -106,6 +108,8 @@ class WeatherBot(discord.Client):
         self.state = load_state()
         self.lock = asyncio.Lock()
         self.task = None
+        self.trader_monitor = TraderMonitor(self)
+        self.trader_setup_task = None
 
     async def on_ready(self):
         LOG.info("Discord connecté : %s", self.user)
@@ -113,6 +117,17 @@ class WeatherBot(discord.Client):
             await self.fetch_channel(channel)
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self.scan_loop())
+        if self.trader_setup_task is None or self.trader_setup_task.done():
+            self.trader_setup_task = asyncio.create_task(self.start_trader_monitor())
+
+    async def start_trader_monitor(self):
+        while not self.is_closed():
+            try:
+                await self.trader_monitor.start()
+                return
+            except Exception:
+                LOG.exception("Initialisation du suivi traders")
+                await asyncio.sleep(300)
 
     async def channel(self, name):
         return self.get_channel(CHANNELS[name]) or await self.fetch_channel(CHANNELS[name])
