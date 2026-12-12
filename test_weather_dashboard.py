@@ -27,7 +27,9 @@ class WeatherDashboardTests(unittest.TestCase):
         lines = market_lines(event, 14)
         self.assertEqual(len(lines), 3)
         self.assertIn('⛔ **13 °C**', lines[0])
-        self.assertIn('Oui **< 0,1 %**', lines[0])
+        self.assertIn('OUI **< 1 %**', lines[0])
+        self.assertIn('NON **> 99 %**', lines[0])
+        self.assertIn('⚠️', lines[0])
         self.assertIn('• **14 °C**', lines[1])
         self.assertIn('**≥ 15 °C**', lines[2])
 

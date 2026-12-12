@@ -18,6 +18,7 @@ from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
                               in_window, market_date, parse_reports, quote_no,
                               rounded_celsius, verified_source)
+from weather_odds import gamma_price, live_price, percent
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
@@ -58,10 +59,14 @@ def inspect_city(city, now: datetime) -> list[dict]:
         quote = quote_no(session, item["no_token"], Decimal("5"))
         if not quote or quote["payout_usdc"] - quote["cost_usdc"] < Decimal("0.03"):
             continue
+        try:
+            displayed = live_price(session, item["market"])
+        except (requests.RequestException, ValueError):
+            displayed = None
         candidates.append({"city": city.name, "station": city.station, "day": day.isoformat(),
                            "event": event, "market": item["market"],
                            "max_temp": str(highest["temperature"]), "max_time": highest["time"],
-                           "rounded": rounded, "quote": quote})
+                           "rounded": rounded, "quote": quote, "displayed_yes": displayed})
     return candidates
 
 
@@ -77,8 +82,17 @@ def alert_embed(candidate: dict) -> discord.Embed:
     embed.add_field(name="Pourquoi ?", value=(
         f"{candidate['station']} : **{candidate['max_temp']} °C** observés "
         f"à {obs:%H:%M} (Paris), soit **{candidate['rounded']} °C** après arrondi."), inline=False)
-    embed.add_field(name="Prix indicatif du NON", value=(
-        f"**{quote['average_price']:.3f} USDC** par part dans le carnet.\n"
+    displayed = candidate.get("displayed_yes")
+    fallback = displayed is None
+    if fallback:
+        displayed = gamma_price(candidate["market"])
+    if displayed is not None:
+        odds = f"OUI **{percent(displayed)}**  ·  NON **{percent(1 - displayed)}**"
+        if fallback:
+            odds += " ⚠️ prix indicatif Gamma"
+        embed.add_field(name="Cote affichée sur le marché", value=odds, inline=False)
+    embed.add_field(name="Prix d'achat du NON", value=(
+        f"**{quote['average_price'] * 100:.1f} ¢** par part pour un achat de 5 USDC dans le carnet.\n"
         f"Pour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
         "si le NON gagne et si le carnet reste identique."), inline=False)
     embed.set_footer(text="Relevé et prix susceptibles de changer ou d'être corrigés · Aucun achat automatique")

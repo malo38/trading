@@ -1,0 +1,37 @@
+import json
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from unittest.mock import patch
+
+from weather_odds import displayed_price, live_price, percent
+
+
+class WeatherOddsTests(unittest.TestCase):
+    def test_midpoint_and_wide_spread_last_trade(self):
+        book = {'bids': [{'price': '0.34', 'size': '20'}],
+                'asks': [{'price': '0.40', 'size': '10'}]}
+        self.assertEqual(displayed_price(book), Decimal('0.37'))
+        book['asks'][0]['price'] = '0.50'
+        self.assertIsNone(displayed_price(book))
+        self.assertEqual(displayed_price(book, Decimal('0.39')), Decimal('0.39'))
+
+    def test_site_style_percent_bounds(self):
+        self.assertEqual(percent(Decimal('0.004')), '< 1 %')
+        self.assertEqual(percent(Decimal('0.934')), '93 %')
+        self.assertEqual(percent(Decimal('0.996')), '> 99 %')
+
+    def test_live_quote_uses_last_trade_when_spread_is_wide(self):
+        market = {'outcomes': json.dumps(['Yes', 'No']),
+                  'clobTokenIds': json.dumps(['123', '456'])}
+        book = {'asset_id': '123',
+                'timestamp': str(int(datetime.now(timezone.utc).timestamp() * 1000)),
+                'bids': [{'price': '0.3', 'size': '10'}],
+                'asks': [{'price': '0.5', 'size': '10'}]}
+        with patch('weather_odds.get_json', side_effect=[book, {'price': '0.42'}]) as get:
+            self.assertEqual(live_price(None, market), Decimal('0.42'))
+        self.assertEqual(get.call_count, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

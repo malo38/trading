@@ -13,6 +13,7 @@ import requests
 from weather_strategy import (PARIS, City, fetch_event, get_json, get_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
+from weather_odds import gamma_price, live_price, percent, yes_token
 
 # Aviation Weather Center stationinfo coordinates, not city-centre coordinates.
 STATIONS = {
@@ -60,15 +61,8 @@ def bracket_order(title: str) -> int:
     return int(match.group(1)) if match else 1000
 
 
-def price_percent(value: Decimal) -> str:
-    if 0 < value < Decimal("0.001"):
-        return "< 0,1 %"
-    if Decimal("0.999") < value < 1:
-        return "> 99,9 %"
-    return f"{value * 100:.1f} %".replace(".", ",")
-
-
-def market_lines(event: dict, rounded_max: int | None) -> list[str]:
+def market_lines(event: dict, rounded_max: int | None,
+                 live_odds: dict[str, Decimal] | None = None) -> list[str]:
     lines = []
     for market in sorted(event.get("markets", []), key=lambda m: bracket_order(m.get("groupItemTitle", ""))):
         title = str(market.get("groupItemTitle") or "")
@@ -76,11 +70,14 @@ def market_lines(event: dict, rounded_max: int | None) -> list[str]:
             continue
         try:
             outcomes = json.loads(market["outcomes"])
-            prices = [Decimal(str(x)) for x in json.loads(market["outcomePrices"])]
-        except (KeyError, TypeError, ValueError, InvalidOperation):
+        except (KeyError, TypeError, ValueError):
             continue
-        if (outcomes != ["Yes", "No"] or len(prices) != 2
-                or any(not p.is_finite() or p < 0 or p > 1 for p in prices)):
+        if outcomes != ["Yes", "No"]:
+            continue
+        token = yes_token(market)
+        live = live_odds.get(token) if live_odds and token else None
+        price = live if live is not None else gamma_price(market)
+        if price is None:
             continue
         below = "or below" in title
         higher = "or higher" in title
@@ -88,7 +85,8 @@ def market_lines(event: dict, rounded_max: int | None) -> list[str]:
         eliminated = rounded_max is not None and not higher and bound < rounded_max
         label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
         marker = "⛔" if eliminated else "•"
-        lines.append(f"{marker} **{label}**  |  Oui **{price_percent(prices[0])}**  ·  Non **{price_percent(prices[1])}**")
+        estimate = " ⚠️" if live is None else ""
+        lines.append(f"{marker} **{label}**  |  OUI **{percent(price)}**  ·  NON **{percent(1 - price)}**{estimate}")
     return lines
 
 
@@ -96,13 +94,27 @@ def collect_city(city: City, now: datetime) -> dict:
     session = requests.Session()
     day = market_date(city, now)
     data = {"city": city, "day": day, "now": now, "event": None, "reports": [],
-            "forecast": None, "errors": []}
+            "forecast": None, "live_odds": {}, "errors": []}
     try:
         event = fetch_event(session, city, day)
         source = verified_source(event, city)
         data["event"] = event
         raw = get_text(session, source)
         data["reports"] = parse_reports(raw, city, day, now)
+        consecutive_failures = 0
+        for market in event.get("markets", []):
+            token = yes_token(market)
+            if not token:
+                continue
+            try:
+                price = live_price(session, market)
+                if price is not None:
+                    data["live_odds"][token] = price
+                consecutive_failures = 0
+            except (requests.RequestException, ValueError):
+                consecutive_failures += 1
+                if consecutive_failures >= 2:
+                    break  # Avoid delaying all city dashboards during a CLOB outage.
     except Exception as exc:
         data["errors"].append(f"Marché ou relevés : {str(exc)[:100]}")
     try:
@@ -146,7 +158,7 @@ def make_embed(data: dict) -> discord.Embed:
     forecast = (f"Vers **{peak[0]}**, environ **{peak[1]} °C** au voisinage de l'aéroport."
                 if peak else "Prévision indisponible.")
     embed.add_field(name="☀️ Pic prévu par le modèle", value=forecast, inline=False)
-    lines = market_lines(event, rounded) if event else []
+    lines = market_lines(event, rounded, data.get("live_odds")) if event else []
     if lines:
         for title, group in (("📊 Cases encore possibles", [line for line in lines if not line.startswith("⛔")]),
                              ("⛔ Cases déjà dépassées", [line for line in lines if line.startswith("⛔")])):
@@ -163,9 +175,12 @@ def make_embed(data: dict) -> discord.Embed:
             for index, part in enumerate(parts):
                 embed.add_field(name=title if index == 0 else f"{title} (suite)",
                                 value=part, inline=False)
-        embed.add_field(name="Lecture des cotes", value="Oui / Non = prix indicatifs de Gamma. "
-                        "⛔ signifie que le maximum officiel observé a déjà dépassé la case. "
-                        "Le prix réellement achetable se vérifie dans le carnet.", inline=False)
+        embed.add_field(name="Lecture des cotes", value=(
+            "OUI / NON = pourcentages du marché Polymarket, tirés du carnet en direct. "
+            "⚠️ = prix indicatif Gamma lorsque le carnet est indisponible. "
+            "⛔ = case dépassée par le maximum officiel. "
+            "Le pourcentage affiché n'est pas forcément le prix d'achat : ouvre le marché pour vérifier l'offre."),
+            inline=False)
     else:
         embed.add_field(name="📊 Cotes Polymarket", value="Marché ou cotes indisponibles.", inline=False)
     source = verified_source(event, city) if event else None
