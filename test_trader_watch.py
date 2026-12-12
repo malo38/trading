@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from trader_watch import group_buys, recent_buys, select_traders
+from trader_watch import alert_text, group_buys, recent_buys, select_traders
 
 
 A = '0x' + 'a' * 40
@@ -64,6 +64,17 @@ class TraderWatchTests(unittest.TestCase):
         self.assertEqual(result[0]['fills'], 2)
         self.assertEqual(result[0]['price'], Decimal(30) / Decimal(70))
         self.assertEqual(result[0]['keys'], ['one', 'two'])
+
+    def test_alert_formats_trader_numbers_restored_from_json(self):
+        trader = {'address': A, 'name': 'Trader', 'month_pnl': '1234.5',
+                  'week_pnl': '52.4', 'month_volume_shares': '60100'}
+        trade = {'trader': trader, 'time': datetime.fromtimestamp(1200, timezone.utc),
+                 'slug': 'test-market', 'is_combo': False, 'title': 'Test',
+                 'outcome': 'Yes', 'cost': Decimal('10'), 'price': Decimal('.5'),
+                 'fills': 1}
+        message = alert_text(trade)
+        self.assertIn('Classement : +1234 USDC', message)
+        self.assertIn('60100 parts', message)
 
 
 if __name__ == '__main__':

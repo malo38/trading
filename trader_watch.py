@@ -148,9 +148,9 @@ def alert_text(trade: dict) -> str:
             f"{trade['title']} — **{trade['outcome']}**\n"
             f"Achat public : {trade['cost']:.2f} USDC à {trade['price']:.3f} USDC/part "
             f"· {stamp:%d/%m %H:%M} (Paris) · {trade['fills']} exécution(s).\n"
-            f"Classement : +{trader['month_pnl']:.0f} USDC sur un mois, "
-            f"+{trader['week_pnl']:.0f} USDC sur une semaine "
-            f"(volume mensuel {trader['month_volume_shares']:.0f} parts).\n"
+            f"Classement : +{number(trader['month_pnl']):.0f} USDC sur un mois, "
+            f"+{number(trader['week_pnl']):.0f} USDC sur une semaine "
+            f"(volume mensuel {number(trader['month_volume_shares']):.0f} parts).\n"
             f"{link}"
             f"[Profil](https://polymarket.com/profile/{trader['address']})\n"
             f"Prix historique du trader, pas une cote actuelle. Aucune copie automatique.")
