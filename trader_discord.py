@@ -13,7 +13,7 @@ from pathlib import Path
 import discord
 import requests
 
-from trader_watch import alert_text, fetch_traders, group_buys, recent_buys
+from trader_watch import SELECTION_VERSION, alert_text, fetch_traders, group_buys, recent_buys
 
 LOG = logging.getLogger("trader-monitor")
 GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "1575249386965958908"))
@@ -24,14 +24,18 @@ CATEGORY = "📈 TRADERS · SUIVI"
 CHANNEL_NAMES = {"alerts": "traders-alertes", "ranking": "traders-classement",
                  "strategy": "traders-strategie", "status": "traders-statut"}
 STRATEGY = ("**Suivi des traders Polymarket**\n"
-            "Le bot lit le classement public de la Data API. Il retient jusqu'à cinq "
-            "portefeuilles présents dans les 100 premiers sur un mois ET une semaine, "
-            "avec au moins 1 000 USDC de gain mensuel, 50 000 parts échangées sur "
-            "un mois et un gain hebdomadaire positif. Le classement change toutes les 6 h.\n"
+            "Le bot choisit au maximum **deux portefeuilles** dans le classement public "
+            "de la Data API. Chacun doit être dans les 100 premiers sur la semaine, "
+            "le mois et l'historique complet ; afficher au moins 1 000 USDC de gain "
+            "hebdomadaire, 10 000 USDC de gain mensuel et 100 000 parts échangées "
+            "sur le mois ; et avoir réalisé une transaction dans les dernières 48 h. "
+            "Le classement est recalculé toutes les 6 h. S'il n'y a qu'un seul profil "
+            "admissible, le bot n'en suit qu'un.\n"
             "Il relève leurs achats publics toutes les 5 min et regroupe les exécutions "
             "d'un même pari dans une alerte. Le prix indiqué est celui payé par le trader, "
             "pas le prix actuellement disponible. Aucun achat ou simulation n'est créé.\n"
-            "Un gain passé ou un gros volume ne garantit rien : les portefeuilles peuvent "
+            "Ces filtres repèrent une performance passée, pas un trader fiable à coup sûr. "
+            "Les portefeuilles peuvent "
             "couvrir leurs risques, acheter plusieurs issues ou agir avant que l'API "
             "publie leur transaction. Le volume du classement est mesuré en parts, pas "
             "en argent investi.")
@@ -46,7 +50,7 @@ def load_state() -> dict:
     return {"seen": [], "watch_since": {}, "channels": {}, "traders": [],
             "ranking_message_id": None, "strategy_message_id": None,
             "status_message_id": None, "last_poll": None, "rank_refreshed": None,
-            "last_error": None}
+            "last_error": None, "selection_version": SELECTION_VERSION}
 
 
 def save_state(data: dict) -> None:
@@ -69,6 +73,12 @@ class TraderMonitor:
     def __init__(self, bot: discord.Client):
         self.bot = bot
         self.state = load_state()
+        if self.state.get("selection_version") != SELECTION_VERSION:
+            self.state["traders"] = []
+            self.state["watch_since"] = {}
+            self.state["rank_refreshed"] = None
+            self.state["selection_version"] = SELECTION_VERSION
+            save_state(self.state)
         self.task = None
 
     async def start(self):
@@ -118,9 +128,14 @@ class TraderMonitor:
         lines = ["📊 **Portefeuilles actuellement suivis**"]
         for index, trader in enumerate(traders, 1):
             lines.append(f"{index}. [{trader['name']}](https://polymarket.com/profile/{trader['address']}) "
-                         f"· mois +{Decimal(trader['month_pnl']):.0f} USDC · semaine "
-                         f"+{Decimal(trader['week_pnl']):.0f} USDC · "
-                         f"{Decimal(trader['month_volume_shares']):.0f} parts/mois")
+                         f"· semaine +{Decimal(trader['week_pnl']):.0f} USDC "
+                         f"(rang {trader['week_rank']}) · mois "
+                         f"+{Decimal(trader['month_pnl']):.0f} USDC "
+                         f"(rang {trader['month_rank']}) · historique "
+                         f"+{Decimal(trader['lifetime_pnl']):.0f} USDC "
+                         f"(rang {trader['lifetime_rank']})\n"
+                         f"   Dernière transaction : <t:{int(datetime.fromisoformat(trader['last_trade']).timestamp())}:R> "
+                         f"· {Decimal(trader['month_volume_shares']):.0f} parts/mois")
         if not traders:
             lines.append("Aucun portefeuille ne remplit actuellement les critères.")
         lines.append("Classement par gains passés ; il ne prédit pas les prochains résultats.")
@@ -149,6 +164,7 @@ class TraderMonitor:
                         t["address"]: previous.get(t["address"], now.isoformat()) for t in traders}
                     self.state["traders"] = [{**t, "month_pnl": str(t["month_pnl"]),
                                               "week_pnl": str(t["week_pnl"]),
+                                              "lifetime_pnl": str(t["lifetime_pnl"]),
                                               "month_volume_shares": str(t["month_volume_shares"])}
                                              for t in traders]
                     self.state["rank_refreshed"] = now.isoformat()

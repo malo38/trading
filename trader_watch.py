@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import requests
@@ -11,9 +11,12 @@ API = "https://data-api.polymarket.com/v2"
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 TIMEOUT = 12
-MIN_MONTH_VOLUME_SHARES = Decimal("50000")
-MIN_MONTH_PNL_USDC = Decimal("1000")
-MAX_TRADERS = 5
+MIN_MONTH_VOLUME_SHARES = Decimal("100000")
+MIN_MONTH_PNL_USDC = Decimal("10000")
+MIN_WEEK_PNL_USDC = Decimal("1000")
+MAX_TRADERS = 2
+MAX_ACTIVITY_AGE = timedelta(hours=48)
+SELECTION_VERSION = 2
 
 
 def number(value) -> Decimal:
@@ -37,34 +40,66 @@ def rows(session: requests.Session, path: str, params: dict) -> list[dict]:
     return data
 
 
-def select_traders(month: list[dict], week: list[dict]) -> list[dict]:
-    """Use 30-day gain, 7-day gain and activity; volume is shares, not capital."""
+def select_traders(month: list[dict], week: list[dict], lifetime: list[dict]) -> list[dict]:
+    """Shortlist portfolios ranked in the top 100 over three periods."""
     weekly = {str(r.get("user_id", "")).lower(): r for r in week}
+    all_time = {str(r.get("user_id", "")).lower(): r for r in lifetime}
     selected = []
     for row in month:
         address = str(row.get("user_id", "")).lower()
-        if not ADDRESS.fullmatch(address) or address not in weekly:
+        if not ADDRESS.fullmatch(address) or address not in weekly or address not in all_time:
             continue
         try:
             pnl = number(row.get("pnl"))
             volume = number(row.get("volume"))
             week_pnl = number(weekly[address].get("pnl"))
-        except ValueError:
+            lifetime_pnl = number(all_time[address].get("pnl"))
+            ranks = (int(row["rank"]), int(weekly[address]["rank"]),
+                     int(all_time[address]["rank"]))
+        except (ValueError, KeyError, TypeError):
             continue
-        if pnl < MIN_MONTH_PNL_USDC or volume < MIN_MONTH_VOLUME_SHARES or week_pnl <= 0:
+        if (pnl < MIN_MONTH_PNL_USDC or volume < MIN_MONTH_VOLUME_SHARES
+                or week_pnl < MIN_WEEK_PNL_USDC or lifetime_pnl <= 0
+                or any(not 1 <= rank <= 100 for rank in ranks)):
             continue
         selected.append({"address": address, "name": str(row.get("user_name") or address[:10]),
                          "month_pnl": pnl, "month_volume_shares": volume,
-                         "week_pnl": week_pnl, "month_rank": int(row["rank"])})
-    selected.sort(key=lambda t: (t["month_pnl"], t["week_pnl"]), reverse=True)
-    return selected[:MAX_TRADERS]
+                         "week_pnl": week_pnl, "lifetime_pnl": lifetime_pnl,
+                         "month_rank": ranks[0], "week_rank": ranks[1],
+                         "lifetime_rank": ranks[2]})
+    selected.sort(key=lambda t: (t["month_rank"] + t["week_rank"] + t["lifetime_rank"],
+                                 -t["week_pnl"], -t["month_pnl"]))
+    return selected
 
 
-def fetch_traders(session: requests.Session) -> list[dict]:
+def fetch_traders(session: requests.Session, now: datetime | None = None) -> list[dict]:
+    now = now or datetime.now(timezone.utc)
     params = {"sort_by": "PNL", "limit": 100, "category": "overall"}
     month = rows(session, "leaderboard", {**params, "time_period": "month"})
     week = rows(session, "leaderboard", {**params, "time_period": "week"})
-    return select_traders(month, week)
+    lifetime = rows(session, "leaderboard", {**params, "time_period": "all"})
+    selected = []
+    for trader in select_traders(month, week, lifetime):
+        response = session.get(f"{API}/activity", params={"user": trader["address"],
+                               "type": "TRADE", "limit": 1}, timeout=TIMEOUT,
+                               headers={"User-Agent": "TradingTraderWatch/1.0"})
+        response.raise_for_status()
+        payload = response.json()
+        activity = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(activity, list):
+            raise ValueError("Réponse activité inattendue")
+        if not activity:
+            continue
+        try:
+            last_trade = datetime.fromtimestamp(int(activity[0]["timestamp"]), timezone.utc)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+        if not timedelta(0) <= now - last_trade <= MAX_ACTIVITY_AGE:
+            continue
+        selected.append({**trader, "last_trade": last_trade.isoformat()})
+        if len(selected) == MAX_TRADERS:
+            break
+    return selected
 
 
 def trade_key(address: str, item: dict) -> str:

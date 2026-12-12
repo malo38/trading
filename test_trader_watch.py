@@ -2,11 +2,12 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from trader_watch import alert_text, group_buys, recent_buys, select_traders
+from trader_watch import alert_text, fetch_traders, group_buys, recent_buys, select_traders
 
 
 A = '0x' + 'a' * 40
 B = '0x' + 'b' * 40
+C = '0x' + 'c' * 40
 
 
 class FakeResponse:
@@ -29,11 +30,31 @@ class FakeSession:
 
 
 class TraderWatchTests(unittest.TestCase):
-    def test_select_requires_two_profitable_periods_and_volume(self):
-        month = [{'user_id': A, 'user_name': 'A', 'pnl': 3000, 'volume': 60000, 'rank': 3},
-                 {'user_id': B, 'user_name': 'B', 'pnl': 8000, 'volume': 0, 'rank': 1}]
-        week = [{'user_id': A, 'pnl': 100}, {'user_id': B, 'pnl': 1000}]
-        self.assertEqual([x['address'] for x in select_traders(month, week)], [A])
+    def test_select_requires_three_ranked_periods_and_volume(self):
+        month = [{'user_id': A, 'user_name': 'A', 'pnl': 30000, 'volume': 160000, 'rank': 3},
+                 {'user_id': B, 'user_name': 'B', 'pnl': 80000, 'volume': 0, 'rank': 1},
+                 {'user_id': C, 'user_name': 'C', 'pnl': 20000, 'volume': 150000, 'rank': 4}]
+        week = [{'user_id': A, 'pnl': 2000, 'rank': 10},
+                {'user_id': B, 'pnl': 1000, 'rank': 2},
+                {'user_id': C, 'pnl': 2000, 'rank': 20}]
+        lifetime = [{'user_id': A, 'pnl': 90000, 'rank': 20},
+                    {'user_id': B, 'pnl': 80000, 'rank': 3}]
+        self.assertEqual([x['address'] for x in select_traders(month, week, lifetime)], [A])
+
+    def test_fetch_skips_inactive_and_limits_to_two(self):
+        month = [{'user_id': address, 'user_name': address[-4:], 'pnl': 30000,
+                  'volume': 160000, 'rank': rank}
+                 for rank, address in enumerate((A, B, C), 1)]
+        week = [{'user_id': address, 'pnl': 2000, 'rank': rank}
+                for rank, address in enumerate((A, B, C), 1)]
+        lifetime = [{'user_id': address, 'pnl': 90000, 'rank': rank}
+                    for rank, address in enumerate((A, B, C), 1)]
+        now = datetime.fromtimestamp(300000, timezone.utc)
+        session = FakeSession([{'data': month}, {'data': week}, {'data': lifetime},
+                               {'data': [{'timestamp': 100000}]},
+                               {'data': [{'timestamp': 299000}]},
+                               {'data': [{'timestamp': 299500}]}])
+        self.assertEqual([x['address'] for x in fetch_traders(session, now)], [B, C])
 
     def test_recent_buys_ignores_old_activity_and_sells(self):
         since = datetime.fromtimestamp(1000, timezone.utc)
