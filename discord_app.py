@@ -24,9 +24,7 @@ LOG = logging.getLogger("weather-alerts")
 SCAN_SECONDS = 120
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "weather_alerts.json"
-OLD_DATA_FILE = DATA_DIR / "weather_paper.json"
-CHANNELS = {name: int(os.environ[f"DISCORD_{name.upper()}_CHANNEL_ID"])
-            for name in ("signals", "status")}
+CHANNELS = {"signals": int(os.environ["DISCORD_SIGNALS_CHANNEL_ID"])}
 
 
 def load_state() -> dict:
@@ -35,13 +33,7 @@ def load_state() -> dict:
         if not isinstance(data.get("sent"), list):
             raise ValueError("Historique des alertes invalide")
         return data
-    status_id = None
-    if OLD_DATA_FILE.exists():
-        try:
-            status_id = json.loads(OLD_DATA_FILE.read_text()).get("status_message_id")
-        except (OSError, ValueError):
-            LOG.warning("Ancien journal illisible ; nouveau statut créé")
-    return {"sent": [], "status_message_id": status_id, "last_scan": None, "last_error": None}
+    return {"sent": [], "last_scan": None, "last_error": None}
 
 
 def save_state(data: dict) -> None:
@@ -73,18 +65,24 @@ def inspect_city(city, now: datetime) -> list[dict]:
     return candidates
 
 
-def alert_text(candidate: dict) -> str:
+def alert_embed(candidate: dict) -> discord.Embed:
     obs = datetime.fromisoformat(candidate["max_time"]).astimezone(PARIS)
     quote = candidate["quote"]
-    return (f"🌡️ **Signal météo · {candidate['city']} · {candidate['day']}**\n"
-            f"**À examiner : NON** sur « {candidate['market']['groupItemTitle']} ».\n"
-            f"Pourquoi : le METAR ordinaire de {candidate['station']} a déjà indiqué "
-            f"**{candidate['max_temp']} °C**, soit **{candidate['rounded']} °C** après arrondi "
-            f"({obs:%H:%M} à Paris). La température maximale du jour ne peut plus être "
-            f"inférieure à ce relevé, sous réserve d'une correction de la source.\n"
-            f"Prix moyen indicatif pour un ordre de 5 USDC : **{quote['average_price']:.3f} USDC** "
-            f"par part NON. Vérifie le carnet et les règles avant toute décision.\n"
-            f"[Voir le marché](https://polymarket.com/event/{candidate['event']['slug']})")
+    gain = quote["payout_usdc"] - quote["cost_usdc"]
+    embed = discord.Embed(
+        title=f"🌡️ {candidate['city']} · NON sur {candidate['market']['groupItemTitle']}",
+        url=f"https://polymarket.com/event/{candidate['event']['slug']}",
+        description="Case déjà dépassée par un relevé officiel. Cote à vérifier avant toute décision.",
+        color=discord.Color.green())
+    embed.add_field(name="Pourquoi ?", value=(
+        f"{candidate['station']} : **{candidate['max_temp']} °C** observés "
+        f"à {obs:%H:%M} (Paris), soit **{candidate['rounded']} °C** après arrondi."), inline=False)
+    embed.add_field(name="Prix indicatif du NON", value=(
+        f"**{quote['average_price']:.3f} USDC** par part dans le carnet.\n"
+        f"Pour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
+        "si le NON gagne et si le carnet reste identique."), inline=False)
+    embed.set_footer(text="Relevé et prix susceptibles de changer ou d'être corrigés · Aucun achat automatique")
+    return embed
 
 
 def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
@@ -165,29 +163,6 @@ class WeatherBot(discord.Client):
     async def channel(self, name):
         return self.get_channel(CHANNELS[name]) or await self.fetch_channel(CHANNELS[name])
 
-    async def status(self, now):
-        error = self.state.get("last_error")
-        message = (f"{'🟢' if not error else '🟠'} **Bot météo : "
-                   f"{'actif' if not error else 'source en erreur'}**\n"
-                   f"Dernier passage : {now.astimezone(PARIS):%d/%m %H:%M} (Paris) · "
-                   f"scan toutes les 2 min.\n"
-                   f"Tableaux par ville mis à jour toutes les 10 min.\n"
-                   f"Alertes seulement : aucun pari, aucune simulation.\n"
-                   f"Créneaux : 12 h–13 h 40 (Tokyo, Séoul, Shanghai) et "
-                   f"19 h–22 h (Paris, Londres, Madrid)."
-                   + (f"\nProblème : {error[:300]}" if error else ""))
-        channel = await self.channel("status")
-        old = self.state.get("status_message_id")
-        if old:
-            try:
-                await (await channel.fetch_message(old)).edit(content=message)
-                return
-            except discord.NotFound:
-                pass
-        sent = await channel.send(message)
-        self.state["status_message_id"] = sent.id
-        save_state(self.state)
-
     async def scan_loop(self):
         while not self.is_closed():
             now = datetime.now(timezone.utc)
@@ -199,7 +174,8 @@ class WeatherBot(discord.Client):
                         key = f"{candidate['city']}:{candidate['day']}"
                         if key in sent:
                             continue
-                        await (await self.channel("signals")).send(alert_text(candidate))
+                        await (await self.channel("signals")).send(
+                            embed=alert_embed(candidate), allowed_mentions=discord.AllowedMentions.none())
                         self.state["sent"].append(key)
                         sent.add(key)
                         save_state(self.state)
@@ -208,15 +184,10 @@ class WeatherBot(discord.Client):
                     self.state["last_scan"] = now.isoformat()
                     self.state["last_error"] = "; ".join(errors) if errors else None
                     save_state(self.state)
-                    await self.status(now)
                 except Exception as exc:
                     LOG.exception("Cycle bot")
                     self.state["last_error"] = str(exc)
                     save_state(self.state)
-                    try:
-                        await self.status(now)
-                    except Exception:
-                        LOG.exception("Statut Discord")
             await asyncio.sleep(SCAN_SECONDS)
 
 

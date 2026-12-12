@@ -88,7 +88,7 @@ def market_lines(event: dict, rounded_max: int | None) -> list[str]:
         eliminated = rounded_max is not None and not higher and bound < rounded_max
         label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
         marker = "⛔" if eliminated else "•"
-        lines.append(f"{marker} **{label}** · OUI {price_percent(prices[0])} · NON {price_percent(prices[1])}")
+        lines.append(f"{marker} **{label}**  |  Oui **{price_percent(prices[0])}**  ·  Non **{price_percent(prices[1])}**")
     return lines
 
 
@@ -148,19 +148,24 @@ def make_embed(data: dict) -> discord.Embed:
     embed.add_field(name="☀️ Pic prévu par le modèle", value=forecast, inline=False)
     lines = market_lines(event, rounded) if event else []
     if lines:
-        parts, current = [], []
-        for line in lines:
-            if len("\n".join(current + [line])) > 950:
+        for title, group in (("📊 Cases encore possibles", [line for line in lines if not line.startswith("⛔")]),
+                             ("⛔ Cases déjà dépassées", [line for line in lines if line.startswith("⛔")])):
+            if not group:
+                continue
+            parts, current = [], []
+            for line in group:
+                if len("\n".join(current + [line])) > 950:
+                    parts.append("\n".join(current))
+                    current = []
+                current.append(line)
+            if current:
                 parts.append("\n".join(current))
-                current = []
-            current.append(line)
-        if current:
-            parts.append("\n".join(current))
-        for index, part in enumerate(parts):
-            embed.add_field(name="📊 Cotes Polymarket" if index == 0 else "📊 Cotes (suite)",
-                            value=part, inline=False)
-        embed.add_field(name="Repères", value="⛔ Case déjà dépassée par le maximum observé. "
-                        "Pourcentage indicatif du marché, pas un prix d'achat garanti.", inline=False)
+            for index, part in enumerate(parts):
+                embed.add_field(name=title if index == 0 else f"{title} (suite)",
+                                value=part, inline=False)
+        embed.add_field(name="Lecture des cotes", value="Oui / Non = prix indicatifs de Gamma. "
+                        "⛔ signifie que le maximum officiel observé a déjà dépassé la case. "
+                        "Le prix réellement achetable se vérifie dans le carnet.", inline=False)
     else:
         embed.add_field(name="📊 Cotes Polymarket", value="Marché ou cotes indisponibles.", inline=False)
     source = verified_source(event, city) if event else None

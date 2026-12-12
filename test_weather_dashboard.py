@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -26,7 +27,7 @@ class WeatherDashboardTests(unittest.TestCase):
         lines = market_lines(event, 14)
         self.assertEqual(len(lines), 3)
         self.assertIn('⛔ **13 °C**', lines[0])
-        self.assertIn('OUI < 0,1 %', lines[0])
+        self.assertIn('Oui **< 0,1 %**', lines[0])
         self.assertIn('• **14 °C**', lines[1])
         self.assertIn('**≥ 15 °C**', lines[2])
 
@@ -42,6 +43,21 @@ class WeatherDashboardTests(unittest.TestCase):
         self.assertIn('→ **14 °C**', embed['fields'][0]['value'])
         self.assertIn('15 h', embed['fields'][1]['value'])
         self.assertIn('Open-Meteo', embed['fields'][-1]['value'])
+
+    def test_embed_groups_possible_and_excluded_odds(self):
+        market = lambda title: {'groupItemTitle': title,
+                                'outcomes': json.dumps(['Yes', 'No']),
+                                'outcomePrices': json.dumps(['0.2', '0.8'])}
+        now = datetime(2026, 12, 12, 5, tzinfo=timezone.utc)
+        data = {'city': CITIES[0], 'day': date(2026, 12, 12), 'now': now,
+                'reports': [{'time': now.isoformat(), 'temperature': Decimal('13.9')}],
+                'forecast': None, 'event': {'slug': 'test', 'markets': [market('13°C'), market('14°C')]},
+                'errors': []}
+        with patch('weather_dashboard.verified_source', return_value='https://aviationweather.gov/api/data/metar'):
+            fields = make_embed(data).to_dict()['fields']
+        groups = {field['name']: field['value'] for field in fields}
+        self.assertIn('14 °C', groups['📊 Cases encore possibles'])
+        self.assertIn('13 °C', groups['⛔ Cases déjà dépassées'])
 
 
 if __name__ == '__main__':
