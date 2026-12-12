@@ -13,6 +13,8 @@ from pathlib import Path
 import discord
 import requests
 
+from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
+                               collect_city, make_embed)
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
                               in_window, market_date, parse_reports, quote_no,
                               rounded_celsius, verified_source)
@@ -106,6 +108,7 @@ class WeatherBot(discord.Client):
         self.state = load_state()
         self.lock = asyncio.Lock()
         self.task = None
+        self.dashboard_task = None
 
     async def on_ready(self):
         LOG.info("Discord connecté : %s", self.user)
@@ -113,6 +116,52 @@ class WeatherBot(discord.Client):
             await self.fetch_channel(channel)
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self.scan_loop())
+        if self.dashboard_task is None or self.dashboard_task.done():
+            self.dashboard_task = asyncio.create_task(self.dashboard_loop())
+
+    async def ensure_city_channels(self):
+        signal_channel = await self.channel("signals")
+        guild = signal_channel.guild
+        category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
+        if category is None:
+            category = await guild.create_category(CATEGORY_NAME, reason="Tableaux météo par ville")
+        channels = self.state.setdefault("city_channels", {})
+        self.state.setdefault("city_message_ids", {})
+        for city in CITIES:
+            name = f"meteo-{CHANNEL_SLUGS[city.slug]}"
+            channel = discord.utils.get(category.text_channels, name=name)
+            if channel is None:
+                channel = await category.create_text_channel(name, reason="Tableau météo quotidien")
+            channels[city.slug] = channel.id
+        save_state(self.state)
+
+    async def dashboard_loop(self):
+        while not self.is_closed():
+            try:
+                await self.ensure_city_channels()
+                for city in CITIES:
+                    try:
+                        snapshot = await asyncio.to_thread(collect_city, city, datetime.now(timezone.utc))
+                        embed = make_embed(snapshot)
+                        channel_id = self.state["city_channels"][city.slug]
+                        channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+                        old_id = self.state["city_message_ids"].get(city.slug)
+                        if old_id:
+                            try:
+                                await (await channel.fetch_message(old_id)).edit(
+                                    embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                                continue
+                            except discord.NotFound:
+                                pass
+                        message = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                        self.state["city_message_ids"][city.slug] = message.id
+                        save_state(self.state)
+                    except Exception:
+                        LOG.exception("Tableau météo %s", city.name)
+            except Exception:
+                LOG.exception("Initialisation des salons météo")
+            await asyncio.sleep(REFRESH_SECONDS)
+
     async def channel(self, name):
         return self.get_channel(CHANNELS[name]) or await self.fetch_channel(CHANNELS[name])
 
@@ -122,6 +171,7 @@ class WeatherBot(discord.Client):
                    f"{'actif' if not error else 'source en erreur'}**\n"
                    f"Dernier passage : {now.astimezone(PARIS):%d/%m %H:%M} (Paris) · "
                    f"scan toutes les 2 min.\n"
+                   f"Tableaux par ville mis à jour toutes les 10 min.\n"
                    f"Alertes seulement : aucun pari, aucune simulation.\n"
                    f"Créneaux : 12 h–13 h 40 (Tokyo, Séoul, Shanghai) et "
                    f"19 h–22 h (Paris, Londres, Madrid)."

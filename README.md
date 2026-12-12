@@ -17,6 +17,9 @@ Le relevé ou le carnet peuvent être corrigés ou changer après une alerte. L'
 - `signaux-meteo` : alerte avec relevé, raison et lien du marché.
 - `statut-meteo` : état du bot et dernier scan.
 - `strategie-meteo` : explication de la méthode.
+- `meteo-tokyo`, `meteo-seoul`, `meteo-shanghai`, `meteo-paris`, `meteo-londres` et `meteo-madrid` : un tableau par ville dans la catégorie `🌤️ MÉTÉO · VILLES`.
+
+Chaque tableau est un seul message actualisé toutes les dix minutes, toute la journée. Il affiche l'heure locale, le dernier METAR ordinaire et le maximum observé à la station mentionnée dans les règles du marché, puis le pic horaire prévu par Open-Meteo au voisinage de cette station. Toutes les cases du marché et leurs cotes OUI/NON issues de Gamma y figurent ; les cases sous le maximum déjà observé sont repérées. La prévision et les cotes sont indicatives : le résultat officiel dépend des METAR et les prix d'achat réels dépendent du carnet d'ordres.
 
 ## Railway
 
