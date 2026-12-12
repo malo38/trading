@@ -13,7 +13,7 @@ import requests
 from weather_strategy import (PARIS, City, fetch_event, get_json, get_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
-from weather_odds import gamma_price, live_price, percent, yes_token
+from weather_odds import gamma_price, live_price, yes_no_percent, yes_token
 
 # Aviation Weather Center stationinfo coordinates, not city-centre coordinates.
 STATIONS = {
@@ -86,7 +86,8 @@ def market_lines(event: dict, rounded_max: int | None,
         label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
         marker = "⛔" if eliminated else "•"
         estimate = " ⚠️" if live is None else ""
-        lines.append(f"{marker} **{label}**  |  OUI **{percent(price)}**  ·  NON **{percent(1 - price)}**{estimate}")
+        yes, no = yes_no_percent(price)
+        lines.append(f"{marker} **{label}**  |  OUI **{yes}**  ·  NON **{no}**{estimate}")
     return lines
 
 

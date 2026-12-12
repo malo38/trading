@@ -18,7 +18,7 @@ from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
                               in_window, market_date, parse_reports, quote_no,
                               rounded_celsius, verified_source)
-from weather_odds import gamma_price, live_price, percent
+from weather_odds import gamma_price, live_price, yes_no_percent
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
@@ -87,7 +87,8 @@ def alert_embed(candidate: dict) -> discord.Embed:
     if fallback:
         displayed = gamma_price(candidate["market"])
     if displayed is not None:
-        odds = f"OUI **{percent(displayed)}**  ·  NON **{percent(1 - displayed)}**"
+        yes, no = yes_no_percent(displayed)
+        odds = f"OUI **{yes}**  ·  NON **{no}**"
         if fallback:
             odds += " ⚠️ prix indicatif Gamma"
         embed.add_field(name="Cote affichée sur le marché", value=odds, inline=False)

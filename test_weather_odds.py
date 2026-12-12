@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
-from weather_odds import displayed_price, live_price, percent
+from weather_odds import displayed_price, live_price, percent, yes_no_percent
 
 
 class WeatherOddsTests(unittest.TestCase):
@@ -20,6 +20,7 @@ class WeatherOddsTests(unittest.TestCase):
         self.assertEqual(percent(Decimal('0.004')), '< 1 %')
         self.assertEqual(percent(Decimal('0.934')), '93 %')
         self.assertEqual(percent(Decimal('0.996')), '> 99 %')
+        self.assertEqual(yes_no_percent(Decimal('0.365')), ('37 %', '63 %'))
 
     def test_live_quote_uses_last_trade_when_spread_is_wide(self):
         market = {'outcomes': json.dumps(['Yes', 'No']),

@@ -24,6 +24,16 @@ def percent(value: Decimal) -> str:
     return f"{(value * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)} %"
 
 
+def yes_no_percent(yes: Decimal) -> tuple[str, str]:
+    """Keep the displayed whole-percent sides complementary after rounding."""
+    if yes < Decimal("0.01"):
+        return percent(yes), percent(1 - yes)
+    if yes > Decimal("0.99"):
+        return percent(yes), percent(1 - yes)
+    yes_whole = int((yes * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return f"{yes_whole} %", f"{100 - yes_whole} %"
+
+
 def gamma_price(market: dict) -> Decimal | None:
     try:
         values = json.loads(market["outcomePrices"])
