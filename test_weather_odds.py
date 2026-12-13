@@ -39,6 +39,17 @@ class WeatherOddsTests(unittest.TestCase):
         self.assertEqual(quote['no_ask'], Decimal('0.7'))
         self.assertEqual(get.call_count, 1)
 
+    def test_unchanged_one_sided_book_still_has_visible_price(self):
+        market = {'outcomes': '["Yes", "No"]', 'clobTokenIds': '["123", "456"]'}
+        book = {'asset_id': '123', 'tick_size': '0.001', 'last_trade_price': '0.001',
+                'timestamp': '1000000000000', 'bids': [],
+                'asks': [{'price': '0.001', 'size': '50'}]}
+        with patch('weather_odds.get_json', return_value=book):
+            quote = live_quote(None, market)
+        self.assertEqual(percent(quote['yes']), '< 1 %')
+        self.assertEqual(cents(quote['yes_ask'], quote['tick']), '0.1 ¢')
+        self.assertEqual(cents(quote['no_ask'], quote['tick']), '—')
+
 
 if __name__ == '__main__':
     unittest.main()

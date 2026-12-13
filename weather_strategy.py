@@ -183,9 +183,6 @@ def quote_no(session: requests.Session, token: str, budget_usdc: Decimal,
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
-    timestamp = datetime.fromtimestamp(int(book.get("timestamp", 0)) / 1000, tz=timezone.utc)
-    if abs((datetime.now(timezone.utc) - timestamp).total_seconds()) > 90:
-        return None
     asks = []
     for item in book.get("asks", []):
         try:
@@ -224,9 +221,6 @@ def mark_no(session: requests.Session, token: str, shares: Decimal) -> dict | No
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
-    timestamp = datetime.fromtimestamp(int(book.get("timestamp", 0)) / 1000, tz=timezone.utc)
-    if abs((datetime.now(timezone.utc) - timestamp).total_seconds()) > 90:
-        return None
     bids = sorted(((Decimal(str(x["price"])), Decimal(str(x["size"])))
                    for x in book.get("bids", []) if Decimal(str(x["size"])) > 0), reverse=True)
     left = shares

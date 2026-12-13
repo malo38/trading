@@ -70,29 +70,35 @@ def live_quote(session: requests.Session, market: dict) -> dict | None:
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         return None
-    try:
-        stamp = datetime.fromtimestamp(int(book["timestamp"]) / 1000, tz=timezone.utc)
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None
-    if abs((datetime.now(timezone.utc) - stamp).total_seconds()) > 90:
-        return None
+    # The book timestamp is its last *change*, not the age of this HTTP snapshot.
+    fetched_at = datetime.now(timezone.utc)
     # CLOB includes the last price in /book; this is also the site's wide-spread fallback.
     try:
         last = Decimal(str(book["last_trade_price"]))
     except (KeyError, TypeError, ValueError, InvalidOperation):
         last = None
-    price = displayed_price(book, last)
-    if price is None:
-        return None
     try:
-        bid = max(Decimal(str(level["price"])) for level in book["bids"]
-                  if Decimal(str(level["size"])) > 0)
-        ask = min(Decimal(str(level["price"])) for level in book["asks"]
-                  if Decimal(str(level["size"])) > 0)
+        bids = [Decimal(str(level["price"])) for level in book.get("bids", [])
+                if Decimal(str(level["size"])) > 0]
+        asks = [Decimal(str(level["price"])) for level in book.get("asks", [])
+                if Decimal(str(level["size"])) > 0]
+        bid = max(bids) if bids else None
+        ask = min(asks) if asks else None
         tick = Decimal(str(book["tick_size"]))
-        if not (0 < tick < 1 and 0 <= bid <= ask <= 1):
+        if not (0 < tick < 1 and (bid is None or 0 <= bid <= 1)
+                and (ask is None or 0 <= ask <= 1)
+                and (bid is None or ask is None or bid <= ask)):
             return None
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return None
-    return {"yes": price, "yes_ask": ask, "no_ask": 1 - bid,
-            "tick": tick, "timestamp": stamp}
+    price = displayed_price(book, last)
+    if price is None:
+        price = last if last is not None and last.is_finite() and 0 <= last <= 1 else None
+    if price is None and ask is not None and ask < Decimal("0.01"):
+        price = ask
+    if price is None and bid is not None and bid > Decimal("0.99"):
+        price = bid
+    if price is None:
+        return None
+    return {"yes": price, "yes_ask": ask, "no_ask": 1 - bid if bid is not None else None,
+            "tick": tick, "timestamp": fetched_at}
