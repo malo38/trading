@@ -24,6 +24,11 @@ def number(value: Decimal) -> str:
     return format(value.normalize(), "f").replace(".", ",")
 
 
+def market_label(title: str) -> str:
+    label = title.replace("°C", " °C").replace(" or higher", " ou plus").replace(" or below", " ou moins")
+    return " ".join(label.split())
+
+
 def euro(value: Decimal) -> str:
     if 0 < value < Decimal("0.005"):
         return "moins de 0,01 €"
@@ -33,8 +38,7 @@ def euro(value: Decimal) -> str:
 def alert_embed(alert: dict, reading: AlertReading, checked: datetime) -> discord.Embed:
     city = next(c for c in CITIES if c.slug == alert["city_slug"])
     side = alert["side"]
-    market = alert["market_title"].replace("°C", " °C").replace(" or higher", " ou plus").replace(" or below", " ou moins")
-    market = " ".join(market.split())
+    market = market_label(alert["market_title"])
     icon = "🔭" if alert["kind"] == "forecast" else "🌡️"
     title = f"{icon} {city.name} · {side} sur {market}"
     embed = discord.Embed(title=title, url=f"https://polymarket.com/event/{alert['event_slug']}",

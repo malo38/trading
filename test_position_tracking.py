@@ -53,13 +53,13 @@ class PositionTrackingTests(unittest.TestCase):
                     "event_slug": "test", "amount_usdc": "5", "entry_price": "0.335",
                     "shares": "14.925373", "opened_at": "2026-12-13T08:00:00+00:00"}
         embed = position_embed(position).to_dict()
-        self.assertIn("Position déclarée", embed["description"])
+        self.assertIn("Mise **5,00 USDC** · Achat **33,5 ¢/part**", embed["description"])
         position["status"] = "closed"
         position["actual_proceeds_usdc"] = "6.2"
-        fields = position_embed(position).to_dict()["fields"]
-        self.assertEqual(fields[0]["name"], "Vente déclarée")
-        self.assertIn("+1.20 USDC", fields[0]["value"])
-        self.assertFalse(any("maintenant" in f["name"] for f in fields))
+        sale = position_embed(position).description
+        self.assertIn("Vente déclarée", sale)
+        self.assertIn("Retour **6,20 USDC** · Bénéfice **+1,20 USDC**", sale)
+        self.assertNotIn("Revente maintenant", sale)
 
     def test_position_shows_immediate_net_proceeds_and_separate_settlement(self):
         entry = entered_position("5", "50", "9,95")
@@ -73,18 +73,48 @@ class PositionTrackingTests(unittest.TestCase):
             sell = quote_sell(None, "42", Decimal(pos["shares"]), Decimal("0.01"))
         snap = dict(market={}, won=None, sell=sell, exit=exit_analysis(pos, sell), observed=None,
                     displayed=None, now=datetime.now(timezone.utc))
-        fields = position_embed(pos, snap).fields
-        self.assertIn("revends", fields[0].name)
-        self.assertIn("6.35 USDC", fields[0].value)
-        self.assertIn("+1.35 USDC", fields[0].value)
-        self.assertIn("+4.95 USDC", next(f.value for f in fields if "règlement" in f.name))
+        card = position_embed(pos, snap)
+        self.assertEqual(card.title, "📍 Madrid · NON sur 16 °C")
+        self.assertIn("Retour estimé **6,35 USDC** · Bénéfice **+1,35 USDC**", card.description)
+        self.assertIn("Autre température → Retour **9,95 USDC** · Bénéfice **+4,95 USDC**", card.description)
+        self.assertIn("Max 16 °C → Retour **0 USDC** · Perte **−5,00 USDC**", card.description)
         snap["exit"] = exit_analysis(pos, {"proceeds_usdc": Decimal("4.10")})
-        self.assertIn("Perte", position_embed(pos, snap).fields[0].value)
-        self.assertIn("-0.90 USDC", position_embed(pos, snap).fields[0].value)
+        self.assertIn("Perte **−0,90 USDC** (−18,0 %)", position_embed(pos, snap).description)
         snap.update(won=False, market={"closed": True}, exit=None)
-        settled = position_embed(pos, snap).fields[0]
-        self.assertIn("Perdant", settled.name)
-        self.assertIn("-5.00 USDC", settled.value)
+        settled = position_embed(pos, snap).description
+        self.assertIn("Règlement · Perdant", settled)
+        self.assertIn("−5,00 USDC", settled)
+        self.assertNotIn("Revente maintenant", settled)
+
+    def test_city_clock_and_approved_position_format(self):
+        time = datetime(2026, 12, 13, 12, 32, 39, tzinfo=timezone.utc)
+        pos = dict(entered_position("1", "22"), status="open", side="OUI", market_title="12°C",
+                   event_slug="test")
+        snap = dict(market={}, won=None, exit=exit_analysis(pos, {"proceeds_usdc": Decimal("1.354")}),
+                    displayed={"yes": Decimal("0.33")}, observed=Decimal("9"), now=time)
+        for slug, city, clock in (("madrid", "Madrid", "13 h 32"), ("paris", "Paris", "13 h 32"),
+                                  ("london", "Londres", "12 h 32"), ("tokyo", "Tokyo", "21 h 32"),
+                                  ("seoul", "Séoul", "21 h 32"), ("shanghai", "Shanghai", "20 h 32")):
+            with self.subTest(city=city):
+                card = position_embed(dict(pos, city_slug=slug, city=city), snap)
+                self.assertEqual(card.footer.text, f"🕒 {clock} · Heure de {city}")
+                self.assertIn("Retour estimé **1,35 USDC** · Bénéfice **+0,35 USDC** (+35,4 %)", card.description)
+                self.assertIn("Max 12 °C → Retour **≈ 4,55 USDC** · Bénéfice **≈ +3,55 USDC**", card.description)
+                self.assertIn("Autre température → Retour **0 USDC** · Perte **−1,00 USDC**", card.description)
+                self.assertIn("Max atteint **9 °C** · METAR", card.description)
+                self.assertIn("Cote du OUI **33 %** · Polymarket", card.description)
+        close = dict(pos, city="Madrid", status="closed", closed_at="2026-07-12T23:10:00+00:00",
+                     actual_proceeds_usdc="1.50")
+        self.assertEqual(position_embed(close).footer.text, "🕒 13/07 · 01 h 10 · Heure de Madrid")
+
+    def test_bracket_labels_and_side_on_position_card(self):
+        pos = dict(entered_position("1", "50"), city="Madrid", status="open", event_slug="test")
+        for title, side, winner, loser in (
+                ("12°C or higher", "NON", "Max < 12 °C", "Max 12 °C ou plus"),
+                ("-2°C or below", "OUI", "Max -2 °C ou moins", "Max > -2 °C")):
+            card = position_embed(dict(pos, side=side, market_title=title))
+            self.assertIn(f"{winner} → Retour **≈ 2,00 USDC**", card.description)
+            self.assertIn(f"{loser} → Retour **0 USDC**", card.description)
 
     def test_no_resale_amount_when_fees_or_depth_unavailable(self):
         pos = dict(entered_position("5", "50"), city_slug="madrid", day="2026-12-13", market_id="42",
@@ -94,12 +124,12 @@ class PositionTrackingTests(unittest.TestCase):
         with (patch("position_tracking.fetch_event", return_value={"markets": [market]}),
               patch("position_tracking.live_quote", return_value=None),
               patch("position_tracking.quote_sell", return_value=None) as quote):
-            self.assertIn("frais", position_embed(pos, position_snapshot(pos)).fields[0].value)
+            self.assertIn("Frais de revente inconnus", position_embed(pos, position_snapshot(pos)).description)
             quote.assert_not_called()
             market["feesEnabled"] = False
-            field = position_embed(pos, position_snapshot(pos)).fields[0]
-            self.assertIn("acheteurs", field.value)
-            self.assertNotIn("0.00 USDC", field.value)
+            resale = position_embed(pos, position_snapshot(pos)).description.split("🏁")[0]
+            self.assertIn("acheteurs", resale)
+            self.assertNotIn("Retour estimé", resale)
 
 
 if __name__ == "__main__":
