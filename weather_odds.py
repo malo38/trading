@@ -109,7 +109,7 @@ def live_quote(session: requests.Session, market: dict) -> dict | None:
     return quote if quote and quote["yes"] is not None else None
 
 
-def dashboard_quotes(session: requests.Session, markets: list[dict]) -> dict:
+def market_books(session: requests.Session, markets: list[dict]) -> dict:
     pairs = []
     for market in markets:
         yes_id = yes_token(market)
@@ -126,15 +126,25 @@ def dashboard_quotes(session: requests.Session, markets: list[dict]) -> dict:
     payload = response.json()
     if not isinstance(payload, list):
         raise ValueError("Format des carnets de prix inattendu")
-    books = {str(b["asset_id"]): b for b in payload if isinstance(b, dict) and b.get("asset_id")}
-    quotes = {}
-    for yes_id, no_id in pairs:
-        yes = book_quote(books.get(yes_id, {}), yes_id)
-        no = book_quote(books.get(no_id, {}), no_id)
-        if yes or no:
-            quotes[yes_id] = {"yes": yes["yes"] if yes else None,
-                              "yes_ask": yes["yes_ask"] if yes else None,
-                              "no_ask": no["yes_ask"] if no else None,
-                              "tick": (yes or no)["tick"], "no_tick": (no or yes)["tick"],
-                              "timestamp": (yes or no)["timestamp"]}
-    return quotes
+    return {str(b["asset_id"]): b for b in payload if isinstance(b, dict) and b.get("asset_id")}
+
+
+def market_quote(books, market):
+    yes_id = yes_token(market)
+    if not yes_id or market.get("closed"):
+        return None
+    no_id = str(json.loads(market["clobTokenIds"])[1])
+    yes = book_quote(books.get(yes_id, {}), yes_id)
+    no = book_quote(books.get(no_id, {}), no_id)
+    if not (yes or no):
+        return None
+    return {"yes": yes["yes"] if yes else None,
+            "yes_ask": yes["yes_ask"] if yes else None,
+            "no_ask": no["yes_ask"] if no else None,
+            "tick": (yes or no)["tick"], "no_tick": (no or yes)["tick"],
+            "timestamp": (yes or no)["timestamp"]}
+
+
+def dashboard_quotes(session: requests.Session, markets: list[dict]) -> dict:
+    books = market_books(session, markets)
+    return {yes_token(m): quote for m in markets if (quote := market_quote(books, m))}

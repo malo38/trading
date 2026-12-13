@@ -11,7 +11,7 @@ import requests
 
 from weather_odds import live_quote, percent
 from weather_probability import market_fee
-from weather_strategy import (CITIES, PARIS, fetch_event, get_text, parse_reports,
+from weather_strategy import (CITIES, PARIS, fetch_event, metar_text, parse_reports,
                               quote_sell, rounded_celsius, settled_no, verified_source)
 
 TAKE_PROFIT_RATIO = Decimal("1.20")
@@ -87,7 +87,7 @@ def position_snapshot(position: dict) -> dict:
                 sell_issue = "Le carnet des acheteurs est momentanément indisponible."
     observed = None
     try:
-        reports = parse_reports(get_text(session, verified_source(event, city)), city, day, now)
+        reports = parse_reports(metar_text(verified_source(event, city), int(now.timestamp()) // 60), city, day, now)
         if reports:
             observed = max(report["temperature"] for report in reports)
     except (requests.RequestException, ValueError):

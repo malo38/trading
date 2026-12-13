@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import discord
 import requests
 
-from weather_strategy import (PARIS, City, fetch_event, get_json, get_text,
+from weather_strategy import (PARIS, City, fetch_event, get_json, metar_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
 from weather_odds import cents, dashboard_quotes, yes_token
@@ -29,7 +29,7 @@ STATIONS = {
 CHANNEL_SLUGS = {"tokyo": "tokyo", "seoul": "seoul", "shanghai": "shanghai",
                  "paris": "paris", "london": "londres", "madrid": "madrid"}
 CATEGORY_NAME = "🌤️ MÉTÉO · VILLES"
-REFRESH_SECONDS = 30
+REFRESH_SECONDS = 20
 
 
 def forecast_peak_detail(payload: dict, city: City, day) -> tuple[str, Decimal, datetime] | None:
@@ -139,7 +139,7 @@ def collect_city(city: City, now: datetime) -> dict:
         event = fetch_event(session, city, day)
         source = verified_source(event, city)
         data["event"] = event
-        raw = get_text(session, source)
+        raw = metar_text(source, int(now.timestamp()) // 60)
         data["reports"] = parse_reports(raw, city, day, now)
     except Exception as exc:
         data["errors"].append(f"Marché ou relevés : {str(exc)[:100]}")
