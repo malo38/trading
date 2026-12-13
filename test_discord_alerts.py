@@ -10,13 +10,19 @@ from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
-from discord_app import (DAY_ENDED, LIVE_FIELD, UNAVAILABLE, WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
+from discord_app import (WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
                         signal_already_published)
 from position_ui import AlertView
+from weather_alert_card import AlertReading
 from weather_strategy import CITIES, market_date
 
 
 class AlertTests(unittest.TestCase):
+    def setUp(self):
+        forecast = patch("discord_app.cached_forecast", return_value=("15 h", Decimal("14"), None))
+        self.peak = forecast.start()
+        self.addCleanup(forecast.stop)
+
     def test_ensemble_prices_selected_side_in_alert_and_rejects_expensive_depth(self):
         now = datetime(2026, 12, 13, 0, tzinfo=timezone.utc)
         market = {"id": "case-14", "groupItemTitle": "14°C", "closed": False,
@@ -35,25 +41,24 @@ class AlertTests(unittest.TestCase):
               patch("discord_app.market_books", return_value={t: book(None, t) for t in ("123", "456")}),
               patch("discord_app.market_quote", return_value=book_quote)):
             found, statuses = inspect_city(CITIES[0], now)
-            self.assertIn("🟢 Dans la limite", statuses["123"])
-            self.assertIn("🔴 Trop cher", statuses["456"])
+            self.assertEqual(statuses["123"].ask, Decimal("0.33"))
+            self.assertEqual(statuses["456"].ask, Decimal("0.69"))
             # Cheap first level, affordable average, but the last part is above the 40-cent cap.
             split = {"asset_id": "123", "tick_size": "0.01", "asks": [
                 {"price": "0.32", "size": "14"}, {"price": "0.41", "size": "10"}]}
             with patch("discord_app.market_books", return_value={"123": split, "456": book(None, "456")}):
                 candidates, prices = inspect_city(CITIES[0], now)
                 self.assertFalse(candidates)
-                self.assertIn("Trop cher", prices["123"])
-                self.assertIn("jusqu’à 41¢", prices["123"])
+                self.assertEqual(prices["123"].ask, Decimal("0.33"))
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["kind"], "forecast")
         self.assertEqual(alert_metadata(found[0])[1]["signal_peak"], 15)
-        embed = alert_embed(found[0]).to_dict()
-        self.assertIn("PRÉVISION", embed["title"])
-        self.assertIn("pas une certitude", embed["description"])
-        self.assertIn("33", embed["fields"][3]["value"])
-        self.assertIn("45 %", embed["fields"][0]["value"])
-        self.assertIn("40.00 ¢", embed["fields"][0]["value"])
+        record = alert_metadata(found[0])[1]
+        card = alert_embed(record, statuses[record["token"]], now)
+        self.assertEqual(card.title, "🔭 Tokyo · OUI sur 14 °C")
+        for text in ("12 °C", "09 h 00", "14 °C", "15 h", "METAR de Tokyo Haneda", "Open-Meteo",
+                     "33 ¢", "3,03 € au total", "2,03 € de bénéfice brut"):
+            self.assertIn(text, card.description)
 
     def test_single_forecast_alert_even_after_restart_and_price_change(self):
         day = datetime.now(timezone.utc).date().isoformat()
@@ -74,6 +79,7 @@ class AlertTests(unittest.TestCase):
             channel.send.return_value = Mock(id=32, created_at=datetime.now(timezone.utc))
             bot.channel = AsyncMock(return_value=channel)
             bot.refresh_alert_prices = AsyncMock()
+            bot.live_cards = {}
             with (patch("discord_app.CITIES", [CITIES[-1]]),
                   patch("discord_app.inspect_city", return_value=([yes, no], {})),
                   patch("discord_app.alert_embed"), patch("discord_app.save_state"),
@@ -115,9 +121,10 @@ class AlertTests(unittest.TestCase):
             self.assertEqual(inspect_city(CITIES[0], now)[0], [])
             buy.assert_not_called()
             metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01450010"
-            (found,), _ = inspect_city(CITIES[0], now)
+            (found,), readings = inspect_city(CITIES[0], now)
             self.assertEqual(buy.call_args.args[1], "123")
-            self.assertIn("OUI sur 15°C or higher", alert_embed(found).title)
+            card = alert_embed(alert_metadata(found)[1], readings["123"], now)
+            self.assertIn("OUI sur 15 °C ou plus", card.title)
             key, record = alert_metadata(found)
             self.assertEqual((key, record["token"], record["quoted_price"], record["max_temp"]),
                              ("c-42", "123", "0.90", "14.5"))
@@ -203,44 +210,76 @@ class AlertTests(unittest.TestCase):
             now = datetime.now(timezone.utc)
             today = market_date(CITIES[-1], now)
             alert = {"day": today.isoformat(), "city_slug": "madrid", "message_id": 25,
-                     "token": "13", "quoted_price": "0.12"}
-            original = discord.Embed(title="PRÉVISION · Madrid")
-            original.add_field(name="Cotes Polymarket", value="12 ¢")
+                     "market_title": "13°C", "kind": "forecast", "event_slug": "market",
+                     "side": "NON", "token": "13", "quoted_price": "0.12"}
             edit = AsyncMock()
-            channel = Mock(fetch_message=AsyncMock(return_value=Mock(embeds=[original])),
-                           get_partial_message=Mock(return_value=Mock(edit=edit)), send=AsyncMock())
+            channel = Mock(fetch_message=AsyncMock(), get_partial_message=Mock(return_value=Mock(edit=edit)), send=AsyncMock())
             bot = Mock(state={"alerts": {"f-13": alert}}, live_cards={}, channel=AsyncMock(return_value=channel))
+            first = AlertReading(ask=Decimal("0.53"))
+            second = AlertReading(ask=Decimal("0.61"))
 
-            async def refresh(seconds, prices):
+            async def refresh(seconds, reading):
+                prices = {"13": reading} if reading else {}
                 await WeatherBot.refresh_alert_prices(bot, prices, now + timedelta(seconds=seconds))
 
             with patch("discord_app.save_state"):
-                await refresh(0, {"13": "🟢 Dans la limite"})
-                await refresh(30, {"13": "🟢 Dans la limite"})
+                await refresh(0, first)
+                await refresh(30, first)
                 edit.assert_awaited_once()
-                await refresh(120, {"13": "🟢 Dans la limite"})
-                await refresh(150, {"13": "🔴 Trop cher"})
-                await refresh(180, {})
                 card = edit.await_args.kwargs["embed"]
-                self.assertIn(UNAVAILABLE, card.fields[0].value)
+                self.assertEqual(card.title, "🔭 Madrid · NON sur 13 °C")
+                for text in ("53 ¢", "1,89 € au total", "0,89 € de bénéfice brut", "tu perds **1 €**"):
+                    self.assertIn(text, card.description)
+                self.assertNotIn("Exemple", card.description)
+                await refresh(120, first)
+                self.assertEqual(edit.await_count, 2)
+                await refresh(150, second)
+                self.assertIn("61 ¢", edit.await_args.kwargs["embed"].description)
+                await refresh(180, None)
+                card = edit.await_args.kwargs["embed"]
+                self.assertIn("prix indisponible", card.description)
+                self.assertNotIn("bénéfice", card.description)
                 self.assertNotIn("view", edit.await_args.kwargs)
-                self.assertEqual(card.fields[1].name, "Cotes Polymarket à l’envoi")
-                self.assertEqual(card.fields[1].value, "12 ¢")
-                channel.fetch_message.assert_awaited_once_with(25)
                 bot.live_cards.clear()
-                channel.fetch_message.return_value = Mock(embeds=[card])
-                await refresh(210, {"13": "🟢 Dans la limite"})
-                self.assertEqual([f.name for f in edit.await_args.kwargs["embed"].fields],
-                                 [LIVE_FIELD, "Cotes Polymarket à l’envoi"])
+                await refresh(210, first)
+                self.assertIn("53 ¢", edit.await_args.kwargs["embed"].description)
                 alert["day"] = (today - timedelta(days=1)).isoformat()
-                await refresh(240, {})
-                self.assertEqual(edit.await_args.kwargs["embed"].fields[0].value, DAY_ENDED)
+                channel.fetch_message.return_value = Mock(embeds=[edit.await_args.kwargs["embed"]])
+                await refresh(240, second)
+                self.assertIn("Journée terminée", edit.await_args.kwargs["embed"].description)
+                self.assertNotIn("61 ¢", edit.await_args.kwargs["embed"].description)
+                self.assertIn("Dernier prix relevé du NON", edit.await_args.kwargs["embed"].description)
                 count = edit.await_count
-                await refresh(270, {})
+                await refresh(270, None)
                 self.assertEqual(edit.await_count, count)
                 self.assertEqual(alert["quoted_price"], "0.12")
                 channel.send.assert_not_awaited()
         asyncio.run(run())
+
+    def test_real_no_offer_even_if_weather_unavailable_and_micro_profit(self):
+        now = datetime.now(timezone.utc)
+        market = {"id": "m", "groupItemTitle": "13°C or below", "acceptingOrders": True,
+                  "outcomes": '["Yes","No"]', "clobTokenIds": '["1","2"]'}
+        books = {"2": {"asset_id": "2", "tick_size": ".001",
+                       "asks": [{"price": ".999", "size": "8"}], "last_trade_price": ".54"}}
+        with (patch("discord_app.fetch_event", return_value={"markets": [market]}),
+              patch("discord_app.city_evidence", side_effect=ValueError),
+              patch("discord_app.market_books", return_value=books),
+              self.assertLogs("weather-alerts", level="WARNING")):
+            signals, readings = inspect_city(CITIES[-1], now)
+        self.assertEqual(signals, [])
+        self.assertIsNone(readings["1"].ask)
+        self.assertEqual(readings["2"].ask, Decimal(".999"))
+        alert = {"kind": "forecast", "side": "NON", "city_slug": "madrid",
+                 "market_title": "13°C or below", "event_slug": "test"}
+        card = alert_embed(alert, readings["2"], now)
+        self.assertIn("NON sur 13 °C ou moins", card.title)
+        self.assertIn("99,9 ¢", card.description)
+        self.assertIn("moins de 0,01 € de bénéfice brut", card.description)
+        self.assertIn("indisponible", card.description)
+        closed = alert_embed(alert, AlertReading(ask=Decimal(".53"), closed=True), now)
+        self.assertIn("achats fermés", closed.description)
+        self.assertNotIn("bénéfice", closed.description)
 
     def test_forecast_outage_does_not_hide_confirmed_case(self):
         now = datetime(2026, 12, 13, 9, tzinfo=timezone.utc)
