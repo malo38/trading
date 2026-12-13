@@ -9,10 +9,10 @@ from decimal import Decimal, InvalidOperation
 import discord
 import requests
 
-from weather_odds import live_quote, percent
+from weather_odds import live_quote, market_label, money, percent, price_label
 from weather_probability import market_fee
 from weather_strategy import (CITIES, PARIS, fetch_event, get_text, parse_reports,
-                              quote_sell, rounded_celsius, settled_no, verified_source)
+                              quote_sell, settled_no, verified_source)
 
 TAKE_PROFIT_RATIO = Decimal("1.20")
 TAKE_PROFIT_MIN_USDC = Decimal("0.50")
@@ -75,16 +75,16 @@ def position_snapshot(position: dict) -> dict:
             pass
         rate = market_fee(market)
         if market.get("acceptingOrders") is False:
-            sell_issue = "Les ordres sont suspendus sur cette case."
+            sell_issue = "Ventes suspendues."
         elif rate is None:
-            sell_issue = "Les frais de revente de cette case sont indisponibles."
+            sell_issue = "Frais de vente inconnus."
         else:
             try:
                 sell = quote_sell(session, position["token"], Decimal(position["shares"]), rate)
                 if sell is None:
-                    sell_issue = "Pas assez d’acheteurs pour revendre toutes tes parts."
+                    sell_issue = "Pas assez d’acheteurs pour toutes tes parts."
             except (requests.RequestException, ValueError, InvalidOperation, KeyError, TypeError):
-                sell_issue = "Le carnet des acheteurs est momentanément indisponible."
+                sell_issue = "Prix des acheteurs indisponibles."
     observed = None
     try:
         reports = parse_reports(get_text(session, verified_source(event, city)), city, day, now)
@@ -103,56 +103,44 @@ def position_embed(position: dict, snapshot: dict | None = None,
     shares = Decimal(position["shares"])
     closed = position["status"] == "closed"
     embed = discord.Embed(
-        title=f"{'✅ Clôturée' if closed else '📍 Position suivie'} · {position['city']} · "
-              f"{position['side']} sur {position['market_title']}",
+        title=f"{'✅ Vendue / encaissée' if closed else '📍 Position'} · {position['city']} · "
+              f"{position['side']} sur {market_label(position['market_title'])}",
         url=f"https://polymarket.com/event/{position['event_slug']}",
-        description="Position déclarée par toi. Le bot suit les prix publics, sans accès à ton compte Polymarket.",
         color=discord.Color.dark_grey() if closed else discord.Color.blue())
+    lines = [f"Mise · **{money(amount)}** à {price_label(price)} par part"]
     if closed:
         proceeds = Decimal(position["actual_proceeds_usdc"])
-        embed.add_field(name="Vente déclarée", value=(
-            f"Montant récupéré : **{proceeds:.2f} USDC**\n"
-            f"Résultat après ton achat de {amount:.2f} USDC : **{proceeds - amount:+.2f} USDC**"), inline=False)
+        lines.append(f"Récupéré · **{money(proceeds)}**")
+        lines.append(f"Résultat réel · **{money(proceeds - amount, signed=True)}**")
     elif snapshot and snapshot["won"] is not None:
         payout = shares if snapshot["won"] else Decimal(0)
-        embed.add_field(name="Règlement · " + ("Gagnant" if snapshot["won"] else "Perdant"), value=(
-            f"Montant à l’échéance : **≈ {payout:.2f} USDC**\n"
-            f"Résultat par rapport à ton achat : **{payout - amount:+.2f} USDC**"), inline=False)
+        lines.append("🏁 Pari gagné" if snapshot["won"] else "🏁 Pari perdu")
+        lines.append(f"À l’échéance · ≈ **{money(payout)}** (net **{money(payout - amount, signed=True)}**)")
     elif snapshot and snapshot["market"].get("closed"):
-        embed.add_field(name="Marché fermé", value="Revente fermée. En attente du résultat officiel.", inline=False)
+        lines.append("Marché fermé · résultat en attente.")
     else:
         analysis = snapshot["exit"] if snapshot else None
         if analysis is None:
-            reason = (snapshot.get("sell_issue") if snapshot else error) or "Le carnet est momentanément indisponible."
-            value = f"Montant et bénéfice indisponibles. {reason}"
+            reason = (snapshot.get("sell_issue") if snapshot else error) or "Prix indisponible."
+            lines.append(f"Revente · {reason}")
         else:
             profit = analysis["profit"]
-            label = "Bénéfice" if profit > 0 else "Perte" if profit < 0 else "Résultat"
-            value = (f"Tu récupérerais **{analysis['proceeds']:.2f} USDC** après frais de vente.\n"
-                     f"{label} sur tes **{amount:.2f} USDC** investis : "
-                     f"**{profit:+.2f} USDC** ({analysis['return_pct']:+.1f} %).")
-        embed.add_field(name="Si tu revends toutes tes parts maintenant · estimation", value=value, inline=False)
-        if analysis and analysis["review_sale"]:
-            embed.add_field(name="🔔 Revente à examiner", value="Les seuils de +20 % et +0,50 USDC sont atteints.",
-                            inline=False)
-        embed.add_field(name="Si ton pari gagne et que tu le gardes jusqu’au règlement", value=(
-            f"Tu récupérerais **≈ {shares:.2f} USDC**, soit **{shares - amount:+.2f} USDC** "
-            f"par rapport à ton achat."), inline=False)
-
-    opened = datetime.fromisoformat(position["opened_at"]).astimezone(PARIS)
-    shares_prefix = "" if position.get("shares_source") == "declared" else "≈ "
-    embed.add_field(name="Ton entrée", value=(
-        f"**{amount:.2f} USDC** à **{price * 100:.1f} ¢** par part · "
-        f"**{shares_prefix}{shares:.2f} parts**\nDéclarée le {opened:%d/%m à %H:%M} (Paris)"), inline=False)
+            label = "Bénéfice estimé" if profit > 0 else "Perte estimée" if profit < 0 else "Résultat estimé"
+            lines.append(f"Revente après frais · ≈ **{money(analysis['proceeds'])}**")
+            lines.append(f"{label} · **{money(profit, signed=True)}**")
+            if analysis["review_sale"]:
+                lines.append("🔔 Revente à examiner")
+        lines.append(f"Si le pari gagne · ≈ {money(shares)} (net {money(shares - amount, signed=True)})")
+    embed.description = "\n".join(lines)
     if snapshot and not closed:
+        footer = []
         displayed = snapshot["displayed"]
         if displayed:
             chosen = displayed["yes"] if position["side"] == "OUI" else 1 - displayed["yes"]
-            embed.add_field(name="Cote actuelle", value=f"{position['side']} : **{percent(chosen)}**", inline=True)
+            footer.append(f"Cote {position['side']} {percent(chosen)}")
         if snapshot["observed"] is not None:
-            observed = snapshot["observed"]
-            embed.add_field(name="Maximum officiel relevé", value=(
-                f"**{observed} °C**, soit **{rounded_celsius(observed)} °C** après arrondi"), inline=True)
+            footer.append(f"Max observé {snapshot['observed']} °C")
         checked = snapshot["now"].astimezone(PARIS)
-        embed.set_footer(text=f"Actualisé le {checked:%d/%m à %H:%M:%S} (Paris)")
+        footer.append(f"{checked:%d/%m %H:%M} (Paris)")
+        embed.set_footer(text=" · ".join(footer))
     return embed
