@@ -18,19 +18,19 @@ import discord
 import requests
 
 from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
-                               STATIONS, cached_forecast, collect_city, make_embed)
-from weather_strategy import (CITIES, PARIS, observed_markets, fetch_event, get_text,
+                               STATIONS, collect_city, make_embed)
+from weather_strategy import (CITIES, PARIS, fetch_event, get_text,
                               market_date, parse_reports, quote_buy, settled_no,
-                              rounded_celsius, verified_source)
+                              rounded_celsius, verified_source, buy_book)
 from weather_odds import cents, live_quote, percent, yes_token
+from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
+                                 market_fee, observation_window_ok, remaining_maxima)
 from position_tracking import entered_position, position_embed, position_snapshot
 from position_ui import AlertView, PositionView
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
 SCAN_SECONDS = 120
-FORECAST_MIN_ASK = Decimal("0.10")
-FORECAST_MAX_AVERAGE = Decimal("0.45")
 MAX_FORECAST_ALERTS_PER_CITY_DAY = 2
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "weather_alerts.json"
@@ -55,106 +55,119 @@ def save_state(data: dict) -> None:
     os.replace(temp_name, DATA_FILE)
 
 
-def forecast_side(title: str, target: int) -> str | None:
-    match = re.fullmatch(r"(-?\d+)°C( or below| or higher)?", title)
-    if not match:
-        return None
-    bound, kind = int(match.group(1)), match.group(2)
-    if kind is None and bound == target:
-        return "OUI"
-    if (kind == " or below" and target >= bound + 2
-            or kind == " or higher" and target <= bound - 2
-            or kind is None and abs(target - bound) >= 2):
-        return "NON"
-    return None
+def city_evidence(session, city, day, now, event):
+    source = verified_source(event, city)
+    reports = parse_reports(get_text(session, source), city, day, now)
+    reports = [r for r in reports if datetime.fromisoformat(r["time"]) <= now]
+    if not reports:
+        return None, None
+    highest = max(reports, key=lambda report: report["temperature"])
+    maxima = None
+    if observation_window_ok(reports, city, day, now):
+        try:
+            payload = ensemble(city, day, int(now.timestamp()) // 1800)
+            maxima = remaining_maxima(payload, city, day, datetime.fromisoformat(reports[-1]["time"]),
+                                      highest["temperature"])
+        except (requests.RequestException, ValueError):
+            LOG.warning("Ensemble indisponible pour %s", city.name)
+    return highest, maxima
+
+
+def valuation(estimate, rate, tick):
+    probability, hits, total = estimate
+    margin = FORECAST_MARGIN if total else OBSERVED_MARGIN
+    return {"probability": probability, "hits": hits, "members": total, "margin": margin,
+            "price_limit": buy_limit(probability, margin, rate, tick)}
+
+
+def estimate_text(value, side):
+    if value["members"]:
+        basis = (f"**≈ {value['probability'] * 100:.0f} %** · "
+                 f"{value['hits']}/{value['members']} scénarios météo favorables (estimation brute du modèle)")
+    else:
+        basis = ("**100 % si le relevé reste valable**" if value["probability"]
+                 else "**0 % si le relevé reste valable**")
+    if value["price_limit"] <= 0:
+        limit = "Aucun prix d’achat positif avec la marge retenue."
+    else:
+        limit = f"**Prix limite du {side} : {value['price_limit'] * 100:.2f} ¢** par part."
+    return (f"Chances du {side} : {basis}.\n{limit} "
+            f"Frais d’achat et marge de {value['margin'] * 100:.0f} ¢ pris en compte, pour une détention jusqu’au règlement.")
 
 
 def inspect_city(city, now: datetime) -> list[dict]:
-    session = requests.Session()
     day = market_date(city, now)
-    event = fetch_event(session, city, day)
-    source = verified_source(event, city)
-    try:
-        reports = parse_reports(get_text(session, source), city, day, now)
-    except requests.RequestException:
-        reports = []
-    highest = max(reports, key=lambda report: report["temperature"]) if reports else None
-    rounded = rounded_celsius(highest["temperature"]) if highest else None
     candidates = []
-    for item in observed_markets(event, rounded) if rounded is not None else []:
-        market = item["market"]
-        schedule = market.get("feeSchedule") or {}
-        if market.get("feesEnabled") and schedule.get("exponent") != 1:
-            continue  # Fee calculation would not be reliable for this market.
-        fee_rate = Decimal(str(schedule.get("rate", "0.05"))) if market.get("feesEnabled") else Decimal(0)
-        try:
-            quote = quote_buy(session, item["token"], Decimal("5"), fee_rate)
-        except (requests.RequestException, ValueError):
-            continue
-        if not quote or quote["payout_usdc"] - quote["cost_usdc"] < Decimal("0.03"):
-            continue
-        try:
-            displayed = live_quote(session, item["market"])
-        except (requests.RequestException, ValueError):
-            displayed = None
-        if displayed is None:
-            continue
-        candidates.append({"kind": "confirmed", "city": city.name, "station": city.station, "day": day.isoformat(),
-                           "event": event, "market": item["market"], "side": item["side"],
-                           "max_temp": str(highest["temperature"]), "max_time": highest["time"],
-                           "rounded": rounded, "quote": quote, "displayed": displayed})
-    try:
-        forecast = cached_forecast(city, day, int(now.timestamp()) // 600)
-    except (requests.RequestException, ValueError):
-        return candidates
-    if not forecast or forecast[2] + timedelta(hours=1) <= now.astimezone(ZoneInfo(city.zone)):
-        return candidates
-    forecast_hour, forecast_temp, _ = forecast
-    target = rounded_celsius(forecast_temp)
-    # A model prediction close to a rounding boundary is too fragile for a signal.
-    if abs(forecast_temp - Decimal(target)) > Decimal("0.35") or (rounded is not None and rounded > target):
-        return candidates
-    for market in event.get("markets", []):
-        title = str(market.get("groupItemTitle") or "")
-        side = forecast_side(title, target)
-        if side is None:
-            continue
-        if side == "NON" and rounded is not None and (title.endswith("or below") or title.endswith("°C")):
-            bound = int(title.split("°C")[0])
-            if bound < rounded:
-                continue  # This is a confirmed observation, not a forecast signal.
-        if market.get("closed") or not market.get("acceptingOrders") or market.get("resolutionStatus") not in (None, "active"):
-            continue
-        yes = yes_token(market)
-        if not yes:
-            continue
-        try:
+    with requests.Session() as session:
+        event = fetch_event(session, city, day)
+        highest, maxima = city_evidence(session, city, day, now, event)
+        if highest is None:
+            return []
+        rounded = rounded_celsius(highest["temperature"])
+        for market in event.get("markets", []):
+            if (market.get("closed") or not market.get("acceptingOrders")
+                    or market.get("resolutionStatus") not in (None, "active") or not yes_token(market)):
+                continue
+            title = market.get("groupItemTitle", "")
+            fee_rate = market_fee(market)
+            if fee_rate is None:
+                continue
             tokens = json.loads(market["clobTokenIds"])
-            token = yes if side == "OUI" else str(tokens[1])
-        except (KeyError, TypeError, ValueError, IndexError):
-            continue
-        schedule = market.get("feeSchedule") or {}
-        if market.get("feesEnabled") and schedule.get("exponent") != 1:
-            continue
-        fee_rate = Decimal(str(schedule.get("rate", "0.05"))) if market.get("feesEnabled") else Decimal(0)
-        try:
-            displayed = live_quote(session, market)
-            quote = quote_buy(session, token, Decimal("5"), fee_rate)
-        except (requests.RequestException, ValueError):
-            continue
-        displayed_ask = displayed["yes_ask" if side == "OUI" else "no_ask"] if displayed else None
-        if (not displayed or not quote or displayed_ask is None
-                or not FORECAST_MIN_ASK <= displayed_ask <= FORECAST_MAX_AVERAGE
-                or quote["average_price"] > FORECAST_MAX_AVERAGE):
-            continue
-        candidates.append({"kind": "forecast", "city": city.name, "station": city.station,
-                           "day": day.isoformat(), "event": event, "market": market,
-                           "side": side,
-                           "max_temp": str(highest["temperature"]) if highest else None,
-                           "max_time": highest["time"] if highest else None,
-                           "forecast_temp": forecast_temp, "forecast_hour": forecast_hour,
-                           "quote": quote, "displayed": displayed})
+            displayed = None
+            for index, side in enumerate(("OUI", "NON")):
+                estimate = chance(title, side, rounded, maxima)
+                if not estimate or estimate[0] == 0:
+                    continue
+                try:
+                    token = str(tokens[index])
+                    book = buy_book(session, token)
+                    value = valuation(estimate, fee_rate, Decimal(str(book["tick_size"])))
+                    quote = quote_buy(session, token, Decimal("5"), fee_rate, book=book)
+                    if not quote or quote["levels"][-1][0] > value["price_limit"]:
+                        continue
+                    if displayed is None:
+                        displayed = live_quote(session, market)
+                    if not displayed:
+                        continue
+                    net_edge = estimate[0] - quote["average_price"] - quote["fee_usdc"] / quote["shares"]
+                    candidates.append({"kind": "forecast" if value["members"] else "confirmed",
+                                       "city": city.name, "station": city.station, "day": day.isoformat(),
+                                       "event": event, "market": market, "side": side,
+                                       "max_temp": str(highest["temperature"]), "max_time": highest["time"],
+                                       "rounded": rounded, "quote": quote, "displayed": displayed,
+                                       "value": value, "net_edge": net_edge})
+                except (requests.RequestException, ValueError, InvalidOperation, KeyError):
+                    continue
     return candidates
+
+
+def current_estimate(alert):
+    now = datetime.now(timezone.utc)
+    city = next(c for c in CITIES if c.slug == alert["city_slug"])
+    day = date.fromisoformat(alert["day"])
+    if day != market_date(city, now):
+        return "La journée de ce marché est terminée. Son résultat figure dans Bilan."
+    with requests.Session() as session:
+        event = fetch_event(session, city, day)
+        market = next((m for m in event["markets"] if str(m["id"]) == alert["market_id"]), None)
+        if not market or market.get("closed") or not market.get("acceptingOrders"):
+            return "Ce marché n’accepte plus d’achats."
+        highest, maxima = city_evidence(session, city, day, now, event)
+        rate = market_fee(market)
+        estimate = chance(alert["market_title"], alert["side"],
+                          rounded_celsius(highest["temperature"]) if highest else None, maxima)
+        if estimate is None or rate is None:
+            return "Données météo ou frais insuffisants pour calculer un prix limite maintenant."
+        book = buy_book(session, alert["token"])
+        value = valuation(estimate, rate, Decimal(str(book.get("tick_size"))))
+        quote = quote_buy(session, alert["token"], Decimal("5"), rate, book=book)
+        indication = "Achat complet de 5 USDC indisponible dans le carnet vérifié."
+        if quote:
+            comparison = ("dans la limite" if quote["levels"][-1][0] <= value["price_limit"]
+                          else "au-dessus de la limite pour tout ou partie des parts")
+            indication = f"Pour 5 USDC de parts maintenant : **{quote['average_price'] * 100:.2f} ¢** en moyenne, {comparison}."
+        return (f"**{city.name} · {alert['side']} sur {alert['market_title']}**\n"
+                + estimate_text(value, alert["side"]) + "\n" + indication)
 
 
 def alert_embed(candidate: dict) -> discord.Embed:
@@ -166,30 +179,24 @@ def alert_embed(candidate: dict) -> discord.Embed:
         title=(f"🔭 PRÉVISION · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"
                if forecast else f"🌡️ RELEVÉ · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"),
         url=f"https://polymarket.com/event/{candidate['event']['slug']}",
-        description=("Le modèle prévoit ce résultat ou un maximum incompatible avec cette case. "
+        description=("Les scénarios météo et le relevé officiel favorisent ce prix. "
                      "Ce n'est pas confirmé : à examiner, pas une certitude."
                      if forecast else "Seuil atteint selon le relevé officiel actuel." if side == "OUI"
                      else "Case déjà dépassée par un relevé officiel. Cote à vérifier avant toute décision."),
         color=discord.Color.orange() if forecast else discord.Color.green())
-    if forecast:
-        observed = (f"{candidate['max_temp']} °C" if candidate["max_temp"] is not None
-                    else "indisponible")
-        observation = (f"Open-Meteo près de {STATIONS[candidate['station']][0]} ({candidate['station']}) : "
-                       f"pic vers **{candidate['forecast_hour']}**, environ **{candidate['forecast_temp']} °C**.\n"
-                       f"Maximum officiel déjà observé : **{observed}**. "
-                       "La prévision peut se tromper de plusieurs degrés.")
-    else:
-        obs = datetime.fromisoformat(candidate["max_time"]).astimezone(PARIS)
-        observation = (f"{candidate['station']} : **{candidate['max_temp']} °C** observés "
-                       f"à {obs:%H:%M} (Paris), soit **{candidate['rounded']} °C** après arrondi.")
-    embed.add_field(name="Pourquoi ?", value=observation, inline=False)
+    obs = datetime.fromisoformat(candidate["max_time"]).astimezone(ZoneInfo(
+        next(c.zone for c in CITIES if c.station == candidate["station"])))
+    embed.add_field(name=f"Estimation du {side}", value=estimate_text(candidate["value"], side), inline=False)
+    embed.add_field(name="Maximum déjà observé", value=(
+        f"{STATIONS[candidate['station']][0]} : **{candidate['max_temp']} °C** "
+        f"à {obs:%H:%M} (heure locale)."), inline=False)
     displayed = candidate["displayed"]
     odds = (f"Case : **{percent(displayed['yes'])}**\n"
             f"Acheter OUI : **{cents(displayed['yes_ask'], displayed['tick'])}** · "
             f"Acheter NON : **{cents(displayed['no_ask'], displayed['tick'])}**")
     embed.add_field(name="Cotes Polymarket", value=odds, inline=False)
     embed.add_field(name=f"Prix d'achat du {side}", value=(
-        f"**{quote['average_price'] * 100:.1f} ¢** par part pour un achat de 5 USDC dans le carnet.\n"
+        f"**{quote['average_price'] * 100:.1f} ¢** par part pour 5 USDC de parts, hors frais d’achat.\n"
         f"Pour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
         f"si le {side} gagne et si le carnet reste identique."), inline=False)
     embed.add_field(name="Ton choix", value=(
@@ -214,8 +221,9 @@ def alert_metadata(candidate: dict) -> tuple[str, dict]:
         record.update(quoted_price=str(candidate["quote"]["average_price"]),
                       quoted_at=candidate["displayed"]["timestamp"].isoformat(),
                       max_temp=candidate.get("max_temp"), max_time=candidate.get("max_time"))
-        if candidate["kind"] == "forecast":
-            record.update(forecast_temp=str(candidate["forecast_temp"]), forecast_hour=candidate["forecast_hour"])
+        value = candidate["value"]
+        record.update(probability=str(value["probability"]), price_limit=str(value["price_limit"]),
+                      hits=value["hits"], members=value["members"], margin=str(value["margin"]))
     return alert_id, record
 
 
@@ -241,7 +249,7 @@ def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
             except Exception as exc:
                 LOG.exception("Scan %s", jobs[job].name)
                 errors.append(f"{jobs[job].name} : {exc}")
-    candidates.sort(key=lambda c: (c["kind"] == "forecast", -c["quote"]["payout_usdc"] + c["quote"]["cost_usdc"]))
+    candidates.sort(key=lambda c: (c["kind"] == "forecast", -c["net_edge"]))
     return candidates, errors
 
 
@@ -355,7 +363,7 @@ class WeatherBot(discord.Client):
                     record = self.state.setdefault("alerts", {}).setdefault(alert_id, metadata)
                     if record.get("message_id") not in (None, message.id):
                         continue
-                already_visible = any(getattr(button, "custom_id", None) == f"weather:stats:{alert_id}"
+                already_visible = any(getattr(button, "custom_id", None) == f"weather:estimate:{alert_id}"
                                       for row in message.components for button in row.children)
                 if record.get("message_id") and already_visible:
                     continue
@@ -365,6 +373,19 @@ class WeatherBot(discord.Client):
                 await message.edit(view=AlertView(self, alert_id))
             except Exception:
                 LOG.exception("Boutons sur une ancienne alerte")
+
+    async def show_estimate(self, interaction, alert_id):
+        await interaction.response.defer(ephemeral=True)
+        alert = self.state.get("alerts", {}).get(alert_id)
+        if not alert:
+            answer = "Alerte introuvable."
+        else:
+            try:
+                answer = await asyncio.to_thread(current_estimate, alert)
+            except (requests.RequestException, InvalidOperation, ValueError):
+                LOG.exception("Estimation indisponible pour %s", alert_id)
+                answer = "Estimation momentanément indisponible. Réessaie dans quelques minutes."
+        await interaction.followup.send(answer, ephemeral=True)
 
     async def register_skipped(self, interaction: discord.Interaction, alert_id: str):
         if alert_id not in self.state.get("alerts", {}):

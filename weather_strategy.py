@@ -184,11 +184,17 @@ def observed_markets(event: dict, rounded_max: int) -> list[dict]:
     return result
 
 
-def quote_buy(session: requests.Session, token: str, budget_usdc: Decimal,
-              fee_rate: Decimal = FEE_RATE) -> dict | None:
+def buy_book(session, token):
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
+    return book
+
+
+def quote_buy(session: requests.Session, token: str, budget_usdc: Decimal,
+              fee_rate: Decimal = FEE_RATE, *, book=None) -> dict | None:
+    if book is None:
+        book = buy_book(session, token)
     asks = []
     for item in book.get("asks", []):
         try:
