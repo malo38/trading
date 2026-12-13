@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -14,7 +14,8 @@ import requests
 from weather_strategy import (PARIS, City, fetch_event, get_json, get_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
-from weather_odds import cents, live_quote, percent, yes_token
+from weather_odds import cents, dashboard_quotes, yes_token
+from odds_table import OddsRow
 
 # Aviation Weather Center stationinfo coordinates, not city-centre coordinates.
 STATIONS = {
@@ -62,39 +63,62 @@ def forecast_peak(payload: dict, city: City, day) -> tuple[str, Decimal] | None:
     return detail[:2] if detail else None
 
 
-def bracket_order(title: str) -> int:
-    match = re.match(r"(-?\d+)°C", title)
-    return int(match.group(1)) if match else 1000
+def market_volume(market: dict) -> str:
+    for key in ("volumeNum", "volume"):
+        try:
+            volume = Decimal(str(market.get(key)))
+            if volume.is_finite() and volume >= 0:
+                rounded = volume.to_integral_value(rounding=ROUND_HALF_UP)
+                return f"{rounded:,f} $".replace(",", " ")
+        except InvalidOperation:
+            continue
+    return "—"
 
 
-def market_lines(event: dict, rounded_max: int | None,
-                 live_odds: dict[str, dict] | None = None) -> list[str]:
-    lines = []
-    for market in sorted(event.get("markets", []), key=lambda m: bracket_order(m.get("groupItemTitle", ""))):
-        title = str(market.get("groupItemTitle") or "")
-        if bracket_order(title) == 1000:
+def table_price(value, tick):
+    label = cents(value, tick)
+    if label == "—":
+        return label
+    number = label.removesuffix(" ¢")
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    return number + "¢"
+
+
+def table_percent(value):
+    if value is None:
+        return "—"
+    if 0 < value < Decimal("0.01"):
+        return "<1%"
+    if Decimal("0.99") < value < 1:
+        return ">99%"
+    return f"{(value * 100).to_integral_value(rounding=ROUND_HALF_UP)}%"
+
+
+def market_rows(data: dict) -> tuple[OddsRow, ...]:
+    high = max((r["temperature"] for r in data["reports"]), default=None)
+    rounded = rounded_celsius(high) if high is not None else None
+    rows = []
+    for market in (data.get("event") or {}).get("markets", []):
+        match = re.fullmatch(r"(-?\d+)°C(?: or (below|higher))?", market.get("groupItemTitle") or "")
+        if not match:
             continue
         try:
-            outcomes = json.loads(market["outcomes"])
+            if json.loads(market["outcomes"]) != ["Yes", "No"]:
+                continue
         except (KeyError, TypeError, ValueError):
             continue
-        if outcomes != ["Yes", "No"]:
-            continue
-        token = yes_token(market)
-        quote = live_odds.get(token) if live_odds and token else None
-        below = "or below" in title
-        higher = "or higher" in title
-        bound = bracket_order(title)
-        eliminated = rounded_max is not None and not higher and bound < rounded_max
-        label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
-        marker = "⛔" if eliminated else "•"
-        if quote:
-            odds = (f"**{percent(quote['yes'])}** · Acheter OUI **{cents(quote['yes_ask'], quote['tick'])}** "
-                    f"· NON **{cents(quote['no_ask'], quote['tick'])}**")
-        else:
-            odds = "Cote momentanément indisponible"
-        lines.append(f"{marker} **{label}**  |  {odds}")
-    return lines
+        degree, kind = int(match[1]), match[2]
+        suffix = {"below": " ou moins", "higher": " ou plus", None: ""}[kind]
+        quote = data.get("live_odds", {}).get(yes_token(market)) or {}
+        tick = quote.get("tick", Decimal("0.01"))
+        can_buy = not market.get("closed") and market.get("acceptingOrders") is not False
+        row = OddsRow(f"{degree}°C{suffix}", market_volume(market), table_percent(quote.get("yes")),
+                      table_price(quote.get("yes_ask") if can_buy else None, tick),
+                      table_price(quote.get("no_ask") if can_buy else None, quote.get("no_tick", tick)),
+                      rounded is not None and kind != "higher" and degree < rounded)
+        rows.append((degree, row))
+    return tuple(row for _, row in sorted(rows, key=lambda item: item[0]))
 
 
 @lru_cache(maxsize=256)
@@ -117,22 +141,13 @@ def collect_city(city: City, now: datetime) -> dict:
         data["event"] = event
         raw = get_text(session, source)
         data["reports"] = parse_reports(raw, city, day, now)
-        consecutive_failures = 0
-        for market in event.get("markets", []):
-            token = yes_token(market)
-            if not token:
-                continue
-            try:
-                quote = live_quote(session, market)
-                if quote is not None:
-                    data["live_odds"][token] = quote
-                consecutive_failures = 0
-            except (requests.RequestException, ValueError):
-                consecutive_failures += 1
-                if consecutive_failures >= 2:
-                    break  # Avoid delaying all city dashboards during a CLOB outage.
     except Exception as exc:
         data["errors"].append(f"Marché ou relevés : {str(exc)[:100]}")
+    if data["event"]:
+        try:
+            data["live_odds"] = dashboard_quotes(session, data["event"].get("markets", []))
+        except (requests.RequestException, ValueError) as exc:
+            data["errors"].append(f"Carnets indisponibles : {str(exc)[:100]}")
     try:
         data["forecast"] = cached_forecast(city, day, int(now.timestamp()) // 600)
     except Exception as exc:
@@ -140,7 +155,7 @@ def collect_city(city: City, now: datetime) -> dict:
     return data
 
 
-def make_embed(data: dict) -> discord.Embed:
+def make_embed(data: dict, rows=None, image_name: str | None = None) -> discord.Embed:
     city, day, now = data["city"], data["day"], data["now"]
     zone = ZoneInfo(city.zone)
     local = now.astimezone(zone)
@@ -170,27 +185,24 @@ def make_embed(data: dict) -> discord.Embed:
     forecast = (f"Vers **{peak[0]}**, environ **{peak[1]} °C** au voisinage de l'aéroport."
                 if peak else "Prévision indisponible.")
     embed.add_field(name="☀️ Pic prévu par le modèle", value=forecast, inline=False)
-    lines = market_lines(event, rounded, data.get("live_odds")) if event else []
-    if lines:
-        for title, group in (("📊 Cases encore possibles", [line for line in lines if not line.startswith("⛔")]),
-                             ("⛔ Cases déjà dépassées", [line for line in lines if line.startswith("⛔")])):
-            if not group:
-                continue
-            parts, current = [], []
-            for line in group:
-                if len("\n".join(current + [line])) > 950:
-                    parts.append("\n".join(current))
-                    current = []
-                current.append(line)
-            if current:
-                parts.append("\n".join(current))
-            for index, part in enumerate(parts):
-                embed.add_field(name=title if index == 0 else f"{title} (suite)",
-                                value=part, inline=False)
+    if rows is None:
+        rows = market_rows(data)
+    if rows:
+        if image_name:
+            embed.set_image(url=f"attachment://{image_name}")
+        else:
+            lines = []
+            for row in rows:
+                line = row.text()
+                if len("\n".join([*lines, line])) > 1000:
+                    embed.add_field(name="Cotes Polymarket", value="\n".join(lines), inline=False)
+                    lines = []
+                lines.append(line)
+            embed.add_field(name="Cotes Polymarket", value="\n".join(lines), inline=False)
         embed.add_field(name="Lecture des cotes", value=(
-            "Le % est la cote de la case sur Polymarket. OUI et NON en ¢ sont les meilleurs prix "
-            "d'achat du carnet au moment du relevé. — signifie qu'aucune offre utilisable "
-            "n'est affichée. ⛔ = case dépassée par le maximum officiel."),
+            "Le % est la cote de la température sur Polymarket. Le volume est le montant échangé sur cette case. "
+            "Les prix OUI et NON sont en centimes par part. — indique une donnée indisponible. "
+            "« Dépassée » indique que la station a déjà mesuré un maximum plus élevé."),
             inline=False)
     else:
         embed.add_field(name="📊 Cotes Polymarket", value="Marché ou cotes indisponibles.", inline=False)

@@ -11,6 +11,7 @@ from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -18,11 +19,13 @@ import discord
 import requests
 
 from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
-                               STATIONS, collect_city, make_embed)
+                               STATIONS, collect_city, make_embed, market_rows, market_volume,
+                               table_percent, table_price)
+from odds_table import render_odds_table
 from weather_strategy import (CITIES, PARIS, fetch_event, get_text,
                               market_date, parse_reports, quote_buy, settled_no,
                               rounded_celsius, verified_source, buy_book)
-from weather_odds import cents, live_quote, percent, yes_token
+from weather_odds import live_quote, yes_token
 from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
                                  market_fee, observation_window_ok, remaining_maxima)
 from position_tracking import entered_position, position_embed, position_snapshot
@@ -200,9 +203,10 @@ def alert_embed(candidate: dict) -> discord.Embed:
     displayed = candidate["displayed"]
     odds = "Cotes OUI et NON à l’envoi non archivées."
     if "yes" in displayed:
-        odds = (f"Case : **{percent(displayed['yes'])}**\n"
-                f"Acheter OUI : **{cents(displayed['yes_ask'], displayed['tick'])}** · "
-                f"Acheter NON : **{cents(displayed['no_ask'], displayed['tick'])}**")
+        odds = (f"**{candidate['market']['groupItemTitle']}** · **{table_percent(displayed['yes'])}** "
+                f"· Vol. {market_volume(candidate['market'])}\n"
+                f"🟢 Acheter OUI **{table_price(displayed['yes_ask'], displayed['tick'])}**   "
+                f"🔴 Acheter NON **{table_price(displayed['no_ask'], displayed['tick'])}**")
     embed.add_field(name="Cotes Polymarket", value=odds, inline=False)
     price_text = "Prix d’achat à l’envoi non archivé."
     if quote:
@@ -306,6 +310,31 @@ def signal_already_published(candidate, published):
         if peak == candidate["signal_peak"]:
             return True
     return False
+
+
+async def publish_dashboard(channel, old_id, snapshot):
+    rows = market_rows(snapshot)
+    image = None
+    if rows and channel.permissions_for(channel.guild.me).attach_files:
+        image = await asyncio.to_thread(render_odds_table, rows)
+    embed = make_embed(snapshot, rows, image[0] if image else None)
+    mentions = discord.AllowedMentions.none()
+
+    def new_file():
+        description = "\n".join(row.text() for row in rows)
+        return discord.File(BytesIO(image[1]), filename=image[0], description=description[:1024])
+
+    if old_id:
+        try:
+            message = await channel.fetch_message(old_id)
+            attachment = next((a for a in message.attachments if image and a.filename == image[0]), None)
+            files = [attachment or new_file()] if image else []
+            return await message.edit(embed=embed, attachments=files, view=None, allowed_mentions=mentions)
+        except discord.NotFound:
+            pass
+    if image:
+        return await channel.send(embed=embed, file=new_file(), allowed_mentions=mentions)
+    return await channel.send(embed=embed, allowed_mentions=mentions)
 
 
 class WeatherBot(discord.Client):
@@ -641,18 +670,12 @@ class WeatherBot(discord.Client):
                     try:
                         if isinstance(snapshot, Exception):
                             raise snapshot
-                        embed = make_embed(snapshot)
                         channel_id = self.state["city_channels"][city.slug]
                         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
                         old_id = self.state["city_message_ids"].get(city.slug)
-                        if old_id:
-                            try:
-                                await (await channel.fetch_message(old_id)).edit(
-                                    embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
-                                continue
-                            except discord.NotFound:
-                                pass
-                        message = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                        message = await publish_dashboard(channel, old_id, snapshot)
+                        if message.id == old_id:
+                            continue
                         self.state["city_message_ids"][city.slug] = message.id
                         save_state(self.state)
                     except Exception:
