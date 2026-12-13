@@ -6,6 +6,8 @@ from decimal import Decimal
 
 import discord
 
+from weather_odds import market_label, money, price_label
+
 
 class EntryModal(discord.ui.Modal):
     def __init__(self, app, alert_id: str):
@@ -44,31 +46,27 @@ def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
     lines = []
     alert = state.get("alerts", {}).get(alert_id)
     if alert:
-        result = {True: "juste", False: "manquée", None: "en attente du règlement"}
-        lines.append(f"**{alert['city']} · {alert['side']} sur {alert['market_title']}** — "
+        result = {True: "gagné", False: "perdu", None: "en attente"}
+        lines.append(f"**{alert['city']} · {alert['side']} sur {market_label(alert['market_title'])}** · "
                      f"{result[alert.get('won')]}")
         if alert.get("quoted_price") is not None:
-            price = Decimal(alert["quoted_price"]) * 100
-            lines.append(f"Prix moyen à l’alerte pour 5 USDC : {price:.2f} ¢ par part.")
-        else:
-            lines.append("Prix à l’alerte non archivé.")
-        if "price_limit" in alert:
-            lines.append(f"À l’envoi : {Decimal(alert['probability']) * 100:.0f} % "
-                         f"({'scénarios météo' if alert['members'] else 'si le relevé reste valable'}), "
-                         f"prix limite {Decimal(alert['price_limit']) * 100:.2f} ¢.")
-    lines.append("\n**Toutes les alertes envoyées**")
+            price = price_label(Decimal(alert["quoted_price"]))
+            line = f"À l’envoi · {price} par part"
+            if "price_limit" in alert:
+                line += f" · max {price_label(Decimal(alert['price_limit']))}"
+            lines.append(line)
     for kind, label in (("confirmed", "Relevés"), ("forecast", "Prévisions")):
         alerts = [a for a in state.get("alerts", {}).values() if a.get("message_id") and a["kind"] == kind]
         wins = sum(a.get("won") is True for a in alerts)
         losses = sum(a.get("won") is False for a in alerts)
-        lines.append(f"{label} · Réussites : {wins} · Échecs : {losses} · En attente : {len(alerts) - wins - losses}")
+        lines.append(f"{label} · {wins} ✅ · {losses} ❌ · {len(alerts) - wins - losses} en attente")
     sales = [p for p in state.get("positions", {}).values()
              if p["owner_id"] == user_id and p["status"] == "closed"]
     if sales:
         net = sum(Decimal(p["actual_proceeds_usdc"]) - Decimal(p["amount_usdc"]) for p in sales)
-        lines.append(f"\n**Tes ventes déclarées ({len(sales)})** · Résultat total : **{net:+.2f} USDC**")
+        lines.append(f"Tes ventes · **{money(net, signed=True)}** au total")
     else:
-        lines.append("\nTu n’as encore déclaré aucune vente.")
+        lines.append("Tes ventes · aucune déclarée.")
     return "\n".join(lines)
 
 

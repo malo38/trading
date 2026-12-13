@@ -53,13 +53,13 @@ class PositionTrackingTests(unittest.TestCase):
                     "event_slug": "test", "amount_usdc": "5", "entry_price": "0.335",
                     "shares": "14.925373", "opened_at": "2026-12-13T08:00:00+00:00"}
         embed = position_embed(position).to_dict()
-        self.assertIn("Position déclarée", embed["description"])
+        self.assertIn("Revente · Prix indisponible.", embed["description"])
         position["status"] = "closed"
         position["actual_proceeds_usdc"] = "6.2"
-        fields = position_embed(position).to_dict()["fields"]
-        self.assertEqual(fields[0]["name"], "Vente déclarée")
-        self.assertIn("+1.20 USDC", fields[0]["value"])
-        self.assertFalse(any("maintenant" in f["name"] for f in fields))
+        body = position_embed(position).description
+        self.assertIn("Récupéré · **6,20 USDC**", body)
+        self.assertIn("Résultat réel · **+1,20 USDC**", body)
+        self.assertNotIn("Si le pari gagne", body)
 
     def test_position_shows_immediate_net_proceeds_and_separate_settlement(self):
         entry = entered_position("5", "50", "9,95")
@@ -73,18 +73,19 @@ class PositionTrackingTests(unittest.TestCase):
             sell = quote_sell(None, "42", Decimal(pos["shares"]), Decimal("0.01"))
         snap = dict(market={}, won=None, sell=sell, exit=exit_analysis(pos, sell), observed=None,
                     displayed=None, now=datetime.now(timezone.utc))
-        fields = position_embed(pos, snap).fields
-        self.assertIn("revends", fields[0].name)
-        self.assertIn("6.35 USDC", fields[0].value)
-        self.assertIn("+1.35 USDC", fields[0].value)
-        self.assertIn("+4.95 USDC", next(f.value for f in fields if "règlement" in f.name))
+        body = position_embed(pos, snap).description
+        self.assertIn("Revente après frais · ≈ **6,35 USDC**", body)
+        self.assertIn("Bénéfice estimé · **+1,35 USDC**", body)
+        self.assertIn("Si le pari gagne · ≈ 9,95 USDC (net +4,95 USDC)", body)
+        self.assertIn("Revente à examiner", body)
+        self.assertLessEqual(len(body.splitlines()), 5)
         snap["exit"] = exit_analysis(pos, {"proceeds_usdc": Decimal("4.10")})
-        self.assertIn("Perte", position_embed(pos, snap).fields[0].value)
-        self.assertIn("-0.90 USDC", position_embed(pos, snap).fields[0].value)
+        self.assertIn("Perte estimée · **-0,90 USDC**", position_embed(pos, snap).description)
         snap.update(won=False, market={"closed": True}, exit=None)
-        settled = position_embed(pos, snap).fields[0]
-        self.assertIn("Perdant", settled.name)
-        self.assertIn("-5.00 USDC", settled.value)
+        settled = position_embed(pos, snap).description
+        self.assertIn("Pari perdu", settled)
+        self.assertIn("-5,00 USDC", settled)
+        self.assertNotIn("Si le pari gagne", settled)
 
     def test_no_resale_amount_when_fees_or_depth_unavailable(self):
         pos = dict(entered_position("5", "50"), city_slug="madrid", day="2026-12-13", market_id="42",
@@ -94,12 +95,12 @@ class PositionTrackingTests(unittest.TestCase):
         with (patch("position_tracking.fetch_event", return_value={"markets": [market]}),
               patch("position_tracking.live_quote", return_value=None),
               patch("position_tracking.quote_sell", return_value=None) as quote):
-            self.assertIn("frais", position_embed(pos, position_snapshot(pos)).fields[0].value)
+            self.assertIn("Frais de vente inconnus", position_embed(pos, position_snapshot(pos)).description)
             quote.assert_not_called()
             market["feesEnabled"] = False
-            field = position_embed(pos, position_snapshot(pos)).fields[0]
-            self.assertIn("acheteurs", field.value)
-            self.assertNotIn("0.00 USDC", field.value)
+            body = position_embed(pos, position_snapshot(pos)).description
+            self.assertIn("acheteurs", body)
+            self.assertNotIn("Revente après frais", body)
 
 
 if __name__ == "__main__":

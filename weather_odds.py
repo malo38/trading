@@ -34,6 +34,20 @@ def cents(value: Decimal | None, tick: Decimal) -> str:
     return f"{value * 100:.{places}f} ¢"
 
 
+def market_label(title: str) -> str:
+    return title.replace(" °C", "°C").replace("°C", " °C").replace(" or higher", " ou plus").replace(" or below", " ou moins")
+
+
+def price_label(price: Decimal) -> str:
+    cents_text = f"{price * 100:.2f}".rstrip("0").rstrip(".")
+    return cents_text.replace(".", ",") + " ¢"
+
+
+def money(amount: Decimal, signed: bool = False) -> str:
+    number = f"{amount:+.2f}" if signed else f"{amount:.2f}"
+    return number.replace(".", ",") + " USDC"
+
+
 def yes_token(market: dict) -> str | None:
     try:
         outcomes = json.loads(market["outcomes"])

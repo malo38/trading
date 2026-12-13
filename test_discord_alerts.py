@@ -41,12 +41,13 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["kind"], "forecast")
         self.assertEqual(alert_metadata(found[0])[1]["signal_peak"], 15)
-        embed = alert_embed(found[0]).to_dict()
+        embed = alert_embed(alert_metadata(found[0])[1]).to_dict()
         self.assertIn("PRÉVISION", embed["title"])
-        self.assertIn("pas une certitude", embed["description"])
-        self.assertIn("33", embed["fields"][3]["value"])
-        self.assertIn("45 %", embed["fields"][0]["value"])
-        self.assertIn("40.00 ¢", embed["fields"][0]["value"])
+        body = embed["description"]
+        for expected in ("45 % selon le modèle", "40 ¢", "33 ¢", "Max observé · 12 °C"):
+            self.assertIn(expected, body)
+        self.assertLessEqual(len(body.splitlines()), 4)
+        self.assertFalse(embed.get("fields"))
 
     def test_single_forecast_alert_even_after_restart_and_price_change(self):
         day = datetime.now(timezone.utc).date().isoformat()
@@ -109,8 +110,9 @@ class AlertTests(unittest.TestCase):
             metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01450010"
             found, = inspect_city(CITIES[0], now)
             self.assertEqual(buy.call_args.args[1], "123")
-            self.assertIn("OUI sur 15°C or higher", alert_embed(found).title)
             key, record = alert_metadata(found)
+            self.assertIn("OUI sur 15 °C ou plus", alert_embed(record).title)
+            self.assertIn("100 % si le relevé reste valable", alert_embed(record).description)
             self.assertEqual((key, record["token"], record["quoted_price"], record["max_temp"]),
                              ("c-42", "123", "0.90", "14.5"))
             buy.return_value = None
@@ -141,8 +143,8 @@ class AlertTests(unittest.TestCase):
             self.assertTrue(response.kwargs["ephemeral"])
             return response.args[0]
         summary = asyncio.run(click())
-        for expected in ("81.00 ¢", "Relevés · Réussites : 1 · Échecs : 0 · En attente : 1",
-                         "Prévisions · Réussites : 0 · Échecs : 1", "-0.80 USDC"):
+        for expected in ("81 ¢", "Relevés · 1 ✅ · 0 ❌ · 1 en attente",
+                         "Prévisions · 0 ✅ · 1 ❌", "-0,80 USDC"):
             self.assertIn(expected, summary)
 
     def test_forecast_outage_does_not_hide_confirmed_case(self):
