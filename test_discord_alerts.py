@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import unittest
 from datetime import datetime, timezone
@@ -7,7 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
-from discord_app import alert_embed, alert_metadata, inspect_city, record_results
+from discord_app import (WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
+                        signal_already_published)
 from position_ui import AlertView
 from weather_strategy import CITIES
 
@@ -38,12 +40,55 @@ class AlertTests(unittest.TestCase):
                 self.assertEqual(inspect_city(CITIES[0], now), [])
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["kind"], "forecast")
+        self.assertEqual(alert_metadata(found[0])[1]["signal_peak"], 15)
         embed = alert_embed(found[0]).to_dict()
         self.assertIn("PRÉVISION", embed["title"])
         self.assertIn("pas une certitude", embed["description"])
         self.assertIn("33", embed["fields"][3]["value"])
         self.assertIn("45 %", embed["fields"][0]["value"])
         self.assertIn("40.00 ¢", embed["fields"][0]["value"])
+
+    def test_single_forecast_alert_even_after_restart_and_price_change(self):
+        day = datetime.now(timezone.utc).date().isoformat()
+        def candidate(market_id, title, side, edge):
+            return {"kind": "forecast", "city": "Madrid", "day": day, "signal_peak": 12,
+                    "side": side, "net_edge": Decimal(edge), "event": {"slug": "event"},
+                    "quote": {"average_price": Decimal("0.30")},
+                    "displayed": {"timestamp": datetime.now(timezone.utc)},
+                    "value": {"probability": Decimal("0.5"), "price_limit": Decimal("0.45"),
+                              "hits": 20, "members": 40, "margin": Decimal("0.05")},
+                    "market": {"id": market_id, "groupItemTitle": title, "clobTokenIds": '["11","22"]'}}
+        yes = candidate("a", "12°C", "OUI", "0.12")
+        no = candidate("b", "13°C", "NON", "0.16")
+
+        async def scan(state):
+            bot = Mock(state=state, lock=asyncio.Lock(), is_closed=Mock(side_effect=[False, True]))
+            channel = AsyncMock()
+            channel.send.return_value = Mock(id=32, created_at=datetime.now(timezone.utc))
+            bot.channel = AsyncMock(return_value=channel)
+            with (patch("discord_app.CITIES", [CITIES[-1]]),
+                  patch("discord_app.inspect_city", return_value=[yes, no]),
+                  patch("discord_app.alert_embed"), patch("discord_app.save_state"),
+                  patch("discord_app.asyncio.sleep", new_callable=AsyncMock)):
+                await WeatherBot.scan_loop(bot)
+            return channel.send.await_count
+        state = {"sent": []}
+        self.assertEqual(asyncio.run(scan(state)), 1)
+        self.assertEqual(list(state["alerts"]), ["f-b"])  # Higher edge wins, even when presented second.
+        persisted = json.loads(json.dumps(state))
+        yes["net_edge"] = Decimal("0.20")
+        self.assertEqual(asyncio.run(scan(persisted)), 0)
+        yes["signal_peak"] = no["signal_peak"] = 14
+        self.assertEqual(asyncio.run(scan(persisted)), 1)
+
+    def test_old_alerts_and_independent_weather_signals(self):
+        candidate = {"kind": "forecast", "city": "Paris", "day": "2026-12-13", "signal_peak": 12}
+        old = {"kind": "forecast", "city": "Paris", "day": "2026-12-13", "message_id": 1}
+        self.assertTrue(signal_already_published(candidate, [old]))
+        self.assertTrue(signal_already_published(candidate, [dict(old, forecast_temp="12.2")]))
+        for different in ({"message_id": None}, {"city": "Madrid"}, {"day": "2026-12-12"},
+                          {"kind": "confirmed"}, {"signal_peak": 14}):
+            self.assertFalse(signal_already_published(candidate, [dict(old, **different)]))
 
     def test_observed_top_bracket_requires_reached_threshold_and_prices_yes(self):
         now = datetime(2026, 12, 13, 9, tzinfo=timezone.utc)

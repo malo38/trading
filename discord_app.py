@@ -104,6 +104,8 @@ def inspect_city(city, now: datetime) -> list[dict]:
         if highest is None:
             return []
         rounded = rounded_celsius(highest["temperature"])
+        # Stable tie-break when two final temperatures have the same number of members.
+        forecast_peak = min(maxima, key=lambda degree: (-maxima[degree], degree)) if maxima else None
         for market in event.get("markets", []):
             if (market.get("closed") or not market.get("acceptingOrders")
                     or market.get("resolutionStatus") not in (None, "active") or not yes_token(market)):
@@ -135,7 +137,8 @@ def inspect_city(city, now: datetime) -> list[dict]:
                                        "event": event, "market": market, "side": side,
                                        "max_temp": str(highest["temperature"]), "max_time": highest["time"],
                                        "rounded": rounded, "quote": quote, "displayed": displayed,
-                                       "value": value, "net_edge": net_edge})
+                                       "value": value, "net_edge": net_edge,
+                                       "signal_peak": forecast_peak if value["members"] else rounded})
                 except (requests.RequestException, ValueError, InvalidOperation, KeyError):
                     continue
     return candidates
@@ -222,7 +225,7 @@ def alert_metadata(candidate: dict) -> tuple[str, dict]:
                       quoted_at=candidate["displayed"]["timestamp"].isoformat(),
                       max_temp=candidate.get("max_temp"), max_time=candidate.get("max_time"))
         value = candidate["value"]
-        record.update(probability=str(value["probability"]), price_limit=str(value["price_limit"]),
+        record.update(signal_peak=candidate["signal_peak"], probability=str(value["probability"]), price_limit=str(value["price_limit"]),
                       hits=value["hits"], members=value["members"], margin=str(value["margin"]))
     return alert_id, record
 
@@ -249,8 +252,26 @@ def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
             except Exception as exc:
                 LOG.exception("Scan %s", jobs[job].name)
                 errors.append(f"{jobs[job].name} : {exc}")
-    candidates.sort(key=lambda c: (c["kind"] == "forecast", -c["net_edge"]))
+    candidates.sort(key=lambda c: (c["kind"] == "forecast", -c["net_edge"], c["side"] != "OUI"))
     return candidates, errors
+
+
+def signal_already_published(candidate, published):
+    """Candidates are ranked by net edge. Each weather signal only gets one message."""
+    for alert in published:
+        if (not alert.get("message_id") or alert["kind"] != candidate["kind"]
+                or alert["city"] != candidate["city"] or alert["day"] != candidate["day"]):
+            continue
+        peak = alert.get("signal_peak")
+        if peak is None:
+            # Older forecasts may have only a point prediction, or no recorded peak.
+            field = "forecast_temp" if alert["kind"] == "forecast" else "max_temp"
+            if alert.get(field) is None:
+                return True
+            peak = rounded_celsius(Decimal(alert[field]))
+        if peak == candidate["signal_peak"]:
+            return True
+    return False
 
 
 class WeatherBot(discord.Client):
@@ -592,7 +613,7 @@ class WeatherBot(discord.Client):
                             key = f"seuil:{candidate['city']}:{candidate['day']}"
                         else:
                             key = f"{candidate['city']}:{candidate['day']}"
-                        if key in sent:
+                        if key in sent or signal_already_published(candidate, self.state.get("alerts", {}).values()):
                             continue
                         alert_id, metadata = alert_metadata(candidate)
                         self.state.setdefault("alerts", {})[alert_id] = metadata
