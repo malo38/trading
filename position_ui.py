@@ -12,16 +12,19 @@ class EntryModal(discord.ui.Modal):
         super().__init__(title="J'ai pris cette position")
         self.app = app
         self.alert_id = alert_id
-        self.amount = discord.ui.TextInput(label="Montant réellement investi (USDC)",
+        self.amount = discord.ui.TextInput(label="Total payé, frais compris (USDC)",
                                            placeholder="Ex. 5", max_length=15)
         self.price = discord.ui.TextInput(label="Prix moyen payé (centimes)",
                                           placeholder="Ex. 33,5", max_length=15)
+        self.shares = discord.ui.TextInput(label="Parts reçues (facultatif)", placeholder="Ex. 14,87",
+                                            max_length=20, required=False)
         self.add_item(self.amount)
         self.add_item(self.price)
+        self.add_item(self.shares)
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.app.register_taken(interaction, self.alert_id,
-                                      str(self.amount.value), str(self.price.value))
+                                      str(self.amount.value), str(self.price.value), str(self.shares.value))
 
 
 class CloseModal(discord.ui.Modal):

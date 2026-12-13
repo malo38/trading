@@ -1,13 +1,14 @@
 import asyncio
 import os
 import unittest
+from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
 from discord_app import alert_metadata
-from position_tracking import entered_position, exit_analysis, position_embed
+from position_tracking import entered_position, exit_analysis, position_embed, position_snapshot
 from position_ui import AlertView, PositionView
 from weather_strategy import quote_sell
 
@@ -56,7 +57,49 @@ class PositionTrackingTests(unittest.TestCase):
         position["status"] = "closed"
         position["actual_proceeds_usdc"] = "6.2"
         fields = position_embed(position).to_dict()["fields"]
-        self.assertIn("+1.20 USDC", fields[-1]["value"])
+        self.assertEqual(fields[0]["name"], "Vente déclarée")
+        self.assertIn("+1.20 USDC", fields[0]["value"])
+        self.assertFalse(any("maintenant" in f["name"] for f in fields))
+
+    def test_position_shows_immediate_net_proceeds_and_separate_settlement(self):
+        entry = entered_position("5", "50", "9,95")
+        pos = dict(entry, status="open", city="Madrid", side="NON", market_title="16°C",
+                   event_slug="test", opened_at="2026-12-13T08:00:00+00:00")
+        self.assertEqual(Decimal(pos["shares"]), Decimal("9.95"))
+        with self.assertRaises(ValueError):
+            entered_position("5", "50", "nan")
+        book = {"asset_id": "42", "bids": [{"price": "0.66", "size": "5"}, {"price": "0.62", "size": "5"}]}
+        with patch("weather_strategy.get_json", return_value=book):
+            sell = quote_sell(None, "42", Decimal(pos["shares"]), Decimal("0.01"))
+        snap = dict(market={}, won=None, sell=sell, exit=exit_analysis(pos, sell), observed=None,
+                    displayed=None, now=datetime.now(timezone.utc))
+        fields = position_embed(pos, snap).fields
+        self.assertIn("revends", fields[0].name)
+        self.assertIn("6.35 USDC", fields[0].value)
+        self.assertIn("+1.35 USDC", fields[0].value)
+        self.assertIn("+4.95 USDC", next(f.value for f in fields if "règlement" in f.name))
+        snap["exit"] = exit_analysis(pos, {"proceeds_usdc": Decimal("4.10")})
+        self.assertIn("Perte", position_embed(pos, snap).fields[0].value)
+        self.assertIn("-0.90 USDC", position_embed(pos, snap).fields[0].value)
+        snap.update(won=False, market={"closed": True}, exit=None)
+        settled = position_embed(pos, snap).fields[0]
+        self.assertIn("Perdant", settled.name)
+        self.assertIn("-5.00 USDC", settled.value)
+
+    def test_no_resale_amount_when_fees_or_depth_unavailable(self):
+        pos = dict(entered_position("5", "50"), city_slug="madrid", day="2026-12-13", market_id="42",
+                   token="99", side="NON", status="open", city="Madrid", market_title="16°C",
+                   event_slug="test", opened_at="2026-12-13T08:00:00+00:00")
+        market = {"id": 42, "acceptingOrders": True, "feesEnabled": True}
+        with (patch("position_tracking.fetch_event", return_value={"markets": [market]}),
+              patch("position_tracking.live_quote", return_value=None),
+              patch("position_tracking.quote_sell", return_value=None) as quote):
+            self.assertIn("frais", position_embed(pos, position_snapshot(pos)).fields[0].value)
+            quote.assert_not_called()
+            market["feesEnabled"] = False
+            field = position_embed(pos, position_snapshot(pos)).fields[0]
+            self.assertIn("acheteurs", field.value)
+            self.assertNotIn("0.00 USDC", field.value)
 
 
 if __name__ == "__main__":
