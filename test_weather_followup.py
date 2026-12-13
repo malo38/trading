@@ -8,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
 import requests
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
@@ -156,6 +157,88 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
 
     async def watch_scan(self, readings):
         await WeatherBot.check_price_watches(self.bot, readings, self.now)
+
+    def prepare_alert_buttons(self):
+        self.state["positions"] = {}
+        self.alert = self.state["alerts"]["a"]
+        self.alert.update(kind="forecast")
+        self.state["sent"] = ["forecast:Madrid:example:7"]
+        self.bot.lock = asyncio.Lock()
+        self.bot.live_cards = {35: "cached"}
+        self.bot.remove_handled_alert = WeatherBot.remove_handled_alert.__get__(self.bot)
+        self.bot.register_skipped = WeatherBot.register_skipped.__get__(self.bot)
+        self.bot.register_taken = WeatherBot.register_taken.__get__(self.bot)
+        self.card = self.channel.get_partial_message.return_value
+        self.card.delete = AsyncMock()
+        self.channel.send.return_value = SimpleNamespace(id=100)
+        self.view = AlertView(self.bot, "a")
+
+    async def test_skip_removes_only_the_alert_and_preserves_history_and_watches(self):
+        self.prepare_alert_buttons()
+        user = interaction(19)
+        await WeatherBot.register_price_watch(self.bot, user, "a", "30")
+        await self.view.skip(user)
+        receipt = user.followup.send.await_args.kwargs
+        self.assertTrue(receipt["ephemeral"])
+        self.assertEqual([button.label for button in receipt["view"].children], ["Bilan"])
+        self.assertEqual(self.state["choices"]["19:a"], "skipped")
+        self.assertFalse(self.state["positions"])
+        self.assertTrue(self.alert["dismissal"]["removed"])
+        self.channel.get_partial_message.assert_called_with(35)
+        self.card.delete.assert_awaited_once()
+        self.assertFalse(self.bot.live_cards)
+        self.assertIn("En attente : 1", alert_summary(self.state, "a", 19))
+        self.assertEqual(self.state["sent"], ["forecast:Madrid:example:7"])
+        self.bot.state = json.loads(json.dumps(self.state))
+        await WeatherBot.refresh_alert_prices(self.bot, {}, self.now)
+        await self.view.skip(user)
+        self.card.delete.assert_awaited_once()
+        await self.watch_scan({"42": AlertReading(ask=Decimal(".29"))})
+        self.assertIn("Voir le marché", self.channel.send.await_args.args[0])
+
+    async def test_take_removes_after_confirmed_card_only(self):
+        self.prepare_alert_buttons()
+        user = interaction(19)
+        await self.view.take(user)
+        user.response.send_modal.assert_awaited_once()
+        self.card.delete.assert_not_awaited()
+        await self.bot.register_taken(user, "a", "0", "32")
+        self.assertNotIn("dismissal", self.alert)
+        async def verify_card_before_delete():
+            position = next(iter(self.state["positions"].values()))
+            self.assertEqual(position["message_id"], 100)
+        self.card.delete.side_effect = verify_card_before_delete
+        with patch("discord_app.position_snapshot", return_value=None):
+            await asyncio.gather(*(self.bot.register_taken(interaction(19), "a", "1", "32") for _ in range(2)))
+        self.assertEqual(self.state["choices"]["19:a"], "taken")
+        self.assertEqual(len(self.state["positions"]), 1)
+        self.card.delete.assert_awaited_once()
+        self.channel.send.assert_awaited_once()
+        await self.view.skip(user)
+        self.assertEqual(self.state["choices"]["19:a"], "taken")
+
+    async def test_position_publish_and_alert_delete_recover_after_restart(self):
+        self.prepare_alert_buttons()
+        self.channel.send.side_effect = OSError("offline")
+        with patch("discord_app.position_snapshot", return_value=None), self.assertLogs("weather-alerts", "WARNING"):
+            await self.bot.register_taken(interaction(19), "a", "1", "32")
+        self.bot.state = json.loads(json.dumps(self.state))
+        await WeatherBot.refresh_alert_prices(self.bot, {}, self.now)
+        self.card.delete.assert_not_awaited()
+        position_id, position = next(iter(self.bot.state["positions"].items()))
+        position.pop("pending_message_until")
+        self.channel.send.side_effect = None
+        with patch("discord_app.position_snapshot", return_value=None):
+            await WeatherBot.update_position(self.bot, position_id, position)
+        self.card.delete.side_effect = OSError("offline")
+        with self.assertLogs("weather-alerts", "WARNING"):
+            await WeatherBot.refresh_alert_prices(self.bot, {}, self.now)
+        self.card.delete.side_effect = discord.NotFound(Mock(status=404, reason="Not Found"), "Unknown Message")
+        self.bot.state = json.loads(json.dumps(self.bot.state))
+        await WeatherBot.refresh_alert_prices(self.bot, {}, self.now)
+        self.assertTrue(self.bot.state["alerts"]["a"]["dismissal"]["removed"])
+        self.assertEqual(self.bot.state["positions"][position_id]["message_id"], 100)
+        self.assertEqual(self.card.delete.await_count, 2)
 
     async def test_open_position_notifies_once_per_revision_across_refreshes_and_restarts(self):
         base = dict(now=self.now, won=None, market={}, exit=None, observed=Decimal(12), displayed=None)

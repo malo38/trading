@@ -106,8 +106,15 @@ def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
 
 
 class AlertView(discord.ui.View):
-    def __init__(self, app, alert_id: str):
-        super().__init__(timeout=None)
+    def __init__(self, app, alert_id: str, *, receipt=False):
+        super().__init__(timeout=900 if receipt else None)
+        self.app = app
+        self.alert_id = alert_id
+        stats = discord.ui.Button(label="Bilan", custom_id=f"weather:stats:{alert_id}")
+        stats.callback = self.stats
+        if receipt:
+            self.add_item(stats)
+            return
         take = discord.ui.Button(label="Oui, je l'ai prise", style=discord.ButtonStyle.success,
                                  custom_id=f"weather:take:{alert_id}")
         skip = discord.ui.Button(label="Non, je passe", style=discord.ButtonStyle.secondary,
@@ -116,8 +123,6 @@ class AlertView(discord.ui.View):
         skip.callback = self.skip
         self.add_item(take)
         self.add_item(skip)
-        stats = discord.ui.Button(label="Bilan", custom_id=f"weather:stats:{alert_id}")
-        stats.callback = self.stats
         self.add_item(stats)
         estimate = discord.ui.Button(label="Chances et prix max", custom_id=f"weather:estimate:{alert_id}")
         estimate.callback = self.estimate
@@ -125,11 +130,10 @@ class AlertView(discord.ui.View):
         watch = discord.ui.Button(label="Préviens-moi à ce prix", emoji="🔔", custom_id=f"weather:watch:{alert_id}")
         watch.callback = self.watch
         self.add_item(watch)
-        self.app = app
-        self.alert_id = alert_id
 
     async def take(self, interaction: discord.Interaction):
-        if self.alert_id not in self.app.state.get("alerts", {}):
+        alert = self.app.state.get("alerts", {}).get(self.alert_id)
+        if alert is None or "dismissal" in alert:
             await interaction.response.send_message("Cette alerte n'est plus suivie.", ephemeral=True)
             return
         await interaction.response.send_modal(EntryModal(self.app, self.alert_id))
