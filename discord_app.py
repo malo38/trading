@@ -247,7 +247,10 @@ class WeatherBot(discord.Client):
         LOG.info("Discord connecté : %s", self.user)
         for channel in CHANNELS.values():
             await self.fetch_channel(channel)
-        await self.ensure_positions_channel()
+        try:
+            await self.ensure_positions_channel()
+        except discord.Forbidden:
+            LOG.warning("Discord refuse la création de #positions-meteo ; les alertes restent actives. Crée ce salon manuellement ou accorde Gérer les salons au bot.")
         if not self.backfilled:
             self.backfilled = True
             try:
@@ -330,6 +333,14 @@ class WeatherBot(discord.Client):
             await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        try:
+            channel = await self.ensure_positions_channel()
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "Je ne peux pas créer #positions-meteo avec mes permissions actuelles. "
+                "Crée ce salon dans la catégorie des alertes, puis réessaie ; aucune position n'a été enregistrée.",
+                ephemeral=True)
+            return
         async with self.lock:
             existing = next((position for position in self.state.get("positions", {}).values()
                              if position["alert_id"] == alert_id and position["owner_id"] == interaction.user.id
@@ -347,7 +358,6 @@ class WeatherBot(discord.Client):
             self.state.setdefault("positions", {})[position_id] = position
             self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "taken"
             save_state(self.state)
-        channel = await self.ensure_positions_channel()
         try:
             snapshot = await asyncio.to_thread(position_snapshot, position)
         except Exception:
