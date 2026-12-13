@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import requests
 
-from weather_strategy import get_json
+from weather_strategy import HEADERS, HTTP_TIMEOUT, get_json
 
 
 def percent(value: Decimal) -> str:
@@ -28,7 +28,7 @@ def percent(value: Decimal) -> str:
 
 def cents(value: Decimal | None, tick: Decimal) -> str:
     """Use the site's cent precision for the current tick size."""
-    if value is None or value >= Decimal("0.999"):
+    if value is None or not 0 < value < 1:
         return "—"
     places = max(0, -tick.as_tuple().exponent - 2)
     return f"{value * 100:.{places}f} ¢"
@@ -49,9 +49,9 @@ def displayed_price(book: dict, last_trade: Decimal | None = None) -> Decimal | 
     """Polymarket uses bid/ask midpoint, or last trade for spread > 10 cents."""
     try:
         bids = [Decimal(str(level["price"])) for level in book.get("bids", [])
-                if Decimal(str(level["size"])) > 0]
+                if Decimal(str(level["size"])) > 0 and 0 < Decimal(str(level["price"])) < 1]
         asks = [Decimal(str(level["price"])) for level in book.get("asks", [])
-                if Decimal(str(level["size"])) > 0]
+                if Decimal(str(level["size"])) > 0 and 0 < Decimal(str(level["price"])) < 1]
         if not bids or not asks:
             return None
         bid, ask = max(bids), min(asks)
@@ -63,11 +63,7 @@ def displayed_price(book: dict, last_trade: Decimal | None = None) -> Decimal | 
         return None
 
 
-def live_quote(session: requests.Session, market: dict) -> dict | None:
-    token = yes_token(market)
-    if not token:
-        return None
-    book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
+def book_quote(book: dict, token: str) -> dict | None:
     if str(book.get("asset_id")) != token:
         return None
     # The book timestamp is its last *change*, not the age of this HTTP snapshot.
@@ -79,9 +75,9 @@ def live_quote(session: requests.Session, market: dict) -> dict | None:
         last = None
     try:
         bids = [Decimal(str(level["price"])) for level in book.get("bids", [])
-                if Decimal(str(level["size"])) > 0]
+                if Decimal(str(level["size"])) > 0 and 0 < Decimal(str(level["price"])) < 1]
         asks = [Decimal(str(level["price"])) for level in book.get("asks", [])
-                if Decimal(str(level["size"])) > 0]
+                if Decimal(str(level["size"])) > 0 and 0 < Decimal(str(level["price"])) < 1]
         bid = max(bids) if bids else None
         ask = min(asks) if asks else None
         tick = Decimal(str(book["tick_size"]))
@@ -100,7 +96,45 @@ def live_quote(session: requests.Session, market: dict) -> dict | None:
         price = bid
     if price is None:
         price = last if last is not None and last.is_finite() and 0 <= last <= 1 else None
-    if price is None:
-        return None
     return {"yes": price, "yes_ask": ask, "no_ask": 1 - bid if bid is not None else None,
             "tick": tick, "timestamp": fetched_at}
+
+
+def live_quote(session: requests.Session, market: dict) -> dict | None:
+    token = yes_token(market)
+    if not token:
+        return None
+    book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
+    quote = book_quote(book, token)
+    return quote if quote and quote["yes"] is not None else None
+
+
+def dashboard_quotes(session: requests.Session, markets: list[dict]) -> dict:
+    pairs = []
+    for market in markets:
+        yes_id = yes_token(market)
+        if yes_id and not market.get("closed"):
+            no_id = str(json.loads(market["clobTokenIds"])[1])
+            if no_id.isdigit() and yes_id != no_id:
+                pairs.append((yes_id, no_id))
+    if not pairs:
+        return {}
+    response = session.post("https://clob.polymarket.com/books",
+                            json=[{"token_id": token} for pair in pairs for token in pair],
+                            headers=HEADERS, timeout=HTTP_TIMEOUT)
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        raise ValueError("Format des carnets de prix inattendu")
+    books = {str(b["asset_id"]): b for b in payload if isinstance(b, dict) and b.get("asset_id")}
+    quotes = {}
+    for yes_id, no_id in pairs:
+        yes = book_quote(books.get(yes_id, {}), yes_id)
+        no = book_quote(books.get(no_id, {}), no_id)
+        if yes or no:
+            quotes[yes_id] = {"yes": yes["yes"] if yes else None,
+                              "yes_ask": yes["yes_ask"] if yes else None,
+                              "no_ask": no["yes_ask"] if no else None,
+                              "tick": (yes or no)["tick"], "no_tick": (no or yes)["tick"],
+                              "timestamp": (yes or no)["timestamp"]}
+    return quotes
