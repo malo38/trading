@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import json
 import logging
 import os
@@ -23,14 +24,14 @@ from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
                                STATIONS, cached_forecast, collect_city, make_embed, market_rows, market_volume,
                                table_percent, table_price)
 from odds_table import render_odds_table
-from weather_alert_card import AlertReading, alert_embed, finish_alert
+from weather_alert_card import AlertReading, alert_embed, finish_alert, market_label, number
 from weather_strategy import (CITIES, PARIS, fetch_event, metar_text,
                               market_date, parse_reports, quote_buy, settled_no,
                               rounded_celsius, verified_source, buy_book)
 from weather_odds import market_books, market_quote, yes_token
 from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
                                  market_fee, observation_window_ok, remaining_maxima)
-from position_tracking import entered_position, position_embed, position_snapshot
+from position_tracking import entered_position, position_embed, position_snapshot, record_sale, sale_number, weather_notice
 from position_ui import AlertView, PositionView
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -378,6 +379,8 @@ class WeatherBot(discord.Client):
         self.results_task = None
         self.backfilled = False
         self.live_cards = {}
+        self.position_locks = defaultdict(asyncio.Lock)
+        self.watch_lock = asyncio.Lock()
 
     async def setup_hook(self):
         for alert_id, alert in self.state.get("alerts", {}).items():
@@ -502,7 +505,7 @@ class WeatherBot(discord.Client):
                     record = self.state.setdefault("alerts", {}).setdefault(alert_id, metadata)
                     if record.get("message_id") not in (None, message.id):
                         continue
-                already_visible = any(getattr(button, "custom_id", None) == f"weather:estimate:{alert_id}"
+                already_visible = any(getattr(button, "custom_id", None) == f"weather:watch:{alert_id}"
                                       for row in message.components for button in row.children)
                 footer = message.embeds[0].footer.text or ""
                 reformatted = (footer.startswith(("Prix du ", "Pari du ")) or
@@ -533,6 +536,90 @@ class WeatherBot(discord.Client):
                 LOG.exception("Estimation indisponible pour %s", alert_id)
                 answer = "Estimation momentanément indisponible. Réessaie dans quelques minutes."
         await interaction.followup.send(answer, ephemeral=True)
+
+    async def send_once(self, channel, record, field, content):
+        """Recover an interrupted Discord delivery before attempting another mention."""
+        if record.get(field) is True:
+            return
+        pending = record.get(field)
+        if pending:
+            since = datetime.fromisoformat(pending["since"])
+            async for message in channel.history(after=since, limit=None):
+                if message.author.id == self.user.id and message.content == pending["content"]:
+                    record[field] = True
+                    save_state(self.state)
+                    return
+            content = pending["content"]
+        else:
+            record[field] = {"since": datetime.now(timezone.utc).isoformat(), "content": content}
+            save_state(self.state)
+        await channel.send(content, allowed_mentions=discord.AllowedMentions(
+            users=[discord.Object(id=record["owner_id"])], everyone=False, roles=False, replied_user=False))
+        record[field] = True
+        save_state(self.state)
+
+    async def register_price_watch(self, interaction, alert_id, text):
+        try:
+            cents = sale_number(text, "Indique un prix en centimes, par exemple 45,5.")
+            if cents >= 100:
+                raise ValueError("Le prix doit être inférieur à 100 ¢.")
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.watch_lock:
+            alert = self.state.get("alerts", {}).get(alert_id)
+            if not alert:
+                await interaction.followup.send("Alerte introuvable.", ephemeral=True)
+                return
+            watches = self.state.setdefault("price_watches", {})
+            key = f"{interaction.user.id}:{alert['token']}"
+            city = next(c for c in CITIES if c.slug == alert["city_slug"])
+            if cents == 0:
+                watches.pop(key, None)
+                response = "🔕 Suivi du prix annulé."
+            elif alert["day"] != market_date(city, datetime.now(timezone.utc)).isoformat() or "won" in alert:
+                response = "Marché terminé."
+            else:
+                watches[key] = {"owner_id": interaction.user.id, "alert_id": alert_id, "target": str(cents / 100)}
+                response = f"🔔 {city.name} · {alert['side']} sur {market_label(alert['market_title'])} · à {number(cents)} ¢ ou moins."
+            save_state(self.state)
+        await interaction.followup.send(response, ephemeral=True)
+
+    async def check_price_watches(self, readings, checked):
+        watches = self.state.get("price_watches", {})
+        for key in list(watches):
+            try:
+                async with self.watch_lock:
+                    watch = watches.get(key)
+                    if watch is None:
+                        continue
+                    alert = self.state["alerts"][watch["alert_id"]]
+                    city = next(c for c in CITIES if c.slug == alert["city_slug"])
+                    now = datetime.now(timezone.utc)
+                    if watch.get("delivered") is True or market_date(city, now).isoformat() != alert["day"] or "won" in alert:
+                        del watches[key]
+                        save_state(self.state)
+                        continue
+                    reading = readings.get(alert["token"])
+                    target = Decimal(watch["target"])
+                    content = ""
+                    if not watch.get("delivered"):
+                        if (not reading or reading.closed or reading.ask is None or reading.ask > target
+                                or (now - checked).total_seconds() > 90):
+                            continue
+                        label = f"{city.name} · {alert['side']} sur {market_label(alert['market_title'])}"
+                        content = (f"<@{watch['owner_id']}> 🔔 **{label}** · prix relevé **{number(reading.ask * 100)} ¢** "
+                                   f"à <t:{int(checked.timestamp())}:T> · ton seuil **{number(target * 100)} ¢**.")
+                    channel = await self.channel("signals")
+                    if content:
+                        link = channel.get_partial_message(alert["message_id"]).jump_url
+                        content += f" [Voir l’alerte]({link})"
+                    await self.send_once(channel, watch, "delivered", content)
+                    del watches[key]
+                    save_state(self.state)
+            except Exception:
+                LOG.exception("Notification de prix %s", key)
 
     async def register_skipped(self, interaction: discord.Interaction, alert_id: str):
         if alert_id not in self.state.get("alerts", {}):
@@ -595,82 +682,89 @@ class WeatherBot(discord.Client):
         link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message.id}"
         await interaction.followup.send(f"Position ajoutée dans [#positions-meteo]({link}).", ephemeral=True)
 
-    async def register_closed(self, interaction: discord.Interaction, position_id: str, proceeds_text: str):
-        try:
-            proceeds = Decimal(proceeds_text.strip().replace(",", "."))
-            if not proceeds.is_finite() or not 0 <= proceeds <= 100000:
-                raise ValueError
-        except (ValueError, InvalidOperation, AttributeError):
-            await interaction.response.send_message("Indique le montant réellement récupéré en USDC.", ephemeral=True)
-            return
+    async def register_sale(self, interaction, position_id, quantity, net, revision):
         await interaction.response.defer(ephemeral=True)
-        async with self.lock:
+        async with self.position_locks[position_id]:
             position = self.state.get("positions", {}).get(position_id)
-            if not position or position["status"] != "open" or position["owner_id"] != interaction.user.id:
-                await interaction.followup.send("Cette position n'est plus ouverte pour toi.", ephemeral=True)
+            if not position or position["owner_id"] != interaction.user.id:
+                await interaction.followup.send("Cette position ne t’appartient pas.", ephemeral=True)
                 return
-            position["status"] = "closed"
-            position["actual_proceeds_usdc"] = str(proceeds)
-            position["closed_at"] = datetime.now(timezone.utc).isoformat()
+            try:
+                record_sale(position, quantity, net, revision, datetime.now(timezone.utc))
+            except ValueError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
             save_state(self.state)
+            try:
+                await self.update_position(position_id, position)
+            except Exception:
+                LOG.exception("Mise à jour de la fiche après vente %s", position_id)
+        response = "Vente partielle enregistrée · solde en suivi." if quantity is not None else "Vente enregistrée · position clôturée."
+        await interaction.followup.send(response, ephemeral=True)
+
+    async def update_position(self, position_id, position):
+        if position["status"] != "open":
+            if position.get("close_card_pending") and position.get("message_id"):
+                channel = await self.ensure_positions_channel()
+                await channel.get_partial_message(position["message_id"]).edit(embed=position_embed(position), view=None)
+                position.pop("close_card_pending")
+                save_state(self.state)
+            return
+        if (not position.get("message_id") and position.get("pending_message_until")
+                and datetime.fromisoformat(position["pending_message_until"]) > datetime.now(timezone.utc)):
+            return
+        try:
+            snapshot = await asyncio.to_thread(position_snapshot, dict(position))
+        except (requests.RequestException, ValueError, InvalidOperation):
+            LOG.warning("Données de revente indisponibles pour %s", position_id)
+            snapshot = None
         channel = await self.ensure_positions_channel()
+        card = {"embed": position_embed(position, snapshot), "view": PositionView(self, position_id),
+                "allowed_mentions": discord.AllowedMentions.none()}
         if position.get("message_id"):
-            await (await channel.fetch_message(position["message_id"])).edit(
-                embed=position_embed(position), view=None,
-                allowed_mentions=discord.AllowedMentions.none())
-        await interaction.followup.send("Vente enregistrée. Le résultat réel est affiché dans #positions-meteo.",
-                                        ephemeral=True)
+            message = channel.get_partial_message(position["message_id"])
+            await message.edit(**card)
+        else:
+            message = await channel.send(**card)
+            position["message_id"] = message.id
+            position.pop("pending_message_until", None)
+            save_state(self.state)
+        if snapshot is None:
+            return
+        owner = f"<@{position['owner_id']}>"
+        link = f"[Voir la position]({message.jump_url})"
+        if position.get("weather_notice") is not True:
+            weather = weather_notice(position, snapshot)
+            if weather or position.get("weather_notice"):
+                await self.send_once(channel, position, "weather_notice", f"{owner} {weather} {link}")
+        analysis = snapshot["exit"]
+        if analysis and analysis["review_sale"] and not position.get("sell_notice_sent"):
+            await channel.send(
+                f"{owner} 🔔 **Revente à examiner** · "
+                f"{position['city']} {position['side']} {position['market_title']} : "
+                f"vente estimée **{analysis['proceeds']:.2f} USDC**, "
+                f"soit **{analysis['profit']:+.2f} USDC** après frais estimés. "
+                f"{link}. Le prix peut changer.",
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            position["sell_notice_sent"] = True
+            save_state(self.state)
+        if snapshot["won"] is not None and not position.get("resolution_notice_sent"):
+            await channel.send(
+                f"{owner} 🏁 Marché **{'gagnant' if snapshot['won'] else 'perdant'}** "
+                f"pour [ta position météo]({message.jump_url}). Vérifie le règlement sur Polymarket.",
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            position["resolution_notice_sent"] = True
+            save_state(self.state)
 
     async def position_loop(self):
         while not self.is_closed():
             started = monotonic()
             for position_id, position in list(self.state.get("positions", {}).items()):
-                if position["status"] != "open":
-                    continue
-                if (not position.get("message_id") and position.get("pending_message_until")
-                        and datetime.fromisoformat(position["pending_message_until"]) > datetime.now(timezone.utc)):
+                if position["status"] != "open" and not position.get("close_card_pending"):
                     continue
                 try:
-                    try:
-                        snapshot = await asyncio.to_thread(position_snapshot, dict(position))
-                    except (requests.RequestException, ValueError, InvalidOperation):
-                        LOG.warning("Données de revente indisponibles pour %s", position_id)
-                        snapshot = None
-                    if position["status"] != "open":
-                        continue
-                    channel = await self.ensure_positions_channel()
-                    if position.get("message_id"):
-                        message = await channel.fetch_message(position["message_id"])
-                        await message.edit(embed=position_embed(position, snapshot),
-                                           view=PositionView(self, position_id),
-                                           allowed_mentions=discord.AllowedMentions.none())
-                    else:
-                        message = await channel.send(embed=position_embed(position, snapshot),
-                                                     view=PositionView(self, position_id),
-                                                     allowed_mentions=discord.AllowedMentions.none())
-                        position["message_id"] = message.id
-                        position.pop("pending_message_until", None)
-                        save_state(self.state)
-                    if snapshot is None:
-                        continue
-                    analysis = snapshot["exit"]
-                    if analysis and analysis["review_sale"] and not position.get("sell_notice_sent"):
-                        await channel.send(
-                            f"<@{position['owner_id']}> 🔔 **Revente à examiner** · "
-                            f"{position['city']} {position['side']} {position['market_title']} : "
-                            f"vente estimée **{analysis['proceeds']:.2f} USDC**, "
-                            f"soit **{analysis['profit']:+.2f} USDC** après frais estimés. "
-                            f"[Voir la position]({message.jump_url}). Le prix peut changer.",
-                            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
-                        position["sell_notice_sent"] = True
-                        save_state(self.state)
-                    if snapshot["won"] is not None and not position.get("resolution_notice_sent"):
-                        await channel.send(
-                            f"<@{position['owner_id']}> 🏁 Marché **{'gagnant' if snapshot['won'] else 'perdant'}** "
-                            f"pour [ta position météo]({message.jump_url}). Vérifie le règlement sur Polymarket.",
-                            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
-                        position["resolution_notice_sent"] = True
-                        save_state(self.state)
+                    async with self.position_locks[position_id]:
+                        await self.update_position(position_id, position)
                 except Exception:
                     LOG.exception("Suivi position %s", position_id)
             await asyncio.sleep(max(1, started + POSITION_REFRESH_SECONDS - monotonic()))
@@ -722,7 +816,7 @@ class WeatherBot(discord.Client):
 
     async def refresh_alert_prices(self, readings, checked):
         days = {city.slug: market_date(city, datetime.now(timezone.utc)).isoformat() for city in CITIES}
-        for alert in list(self.state.get("alerts", {}).values()):
+        for alert_id, alert in list(self.state.get("alerts", {}).items()):
             message_id = alert.get("message_id")
             if not message_id or alert.get("live_finished"):
                 continue
@@ -740,7 +834,9 @@ class WeatherBot(discord.Client):
                     card = finish_alert(message.embeds[0] if message.embeds else alert_embed(alert, AlertReading(), checked))
                 else:
                     card = alert_embed(alert, reading, checked)
-                await channel.get_partial_message(message_id).edit(embed=card, allowed_mentions=discord.AllowedMentions.none())
+                controls = {"view": AlertView(self, alert_id)} if not previous and not ended else {}
+                await channel.get_partial_message(message_id).edit(
+                    embed=card, allowed_mentions=discord.AllowedMentions.none(), **controls)
                 if ended:
                     alert["live_finished"] = True
                     save_state(self.state)
@@ -807,6 +903,7 @@ class WeatherBot(discord.Client):
                     self.state["last_error"] = str(exc)
                     save_state(self.state)
             try:
+                await self.check_price_watches(readings, now)
                 await self.refresh_alert_prices(readings, now)
             except Exception:
                 LOG.exception("Actualisation des alertes")
