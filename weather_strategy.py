@@ -14,7 +14,7 @@ import requests
 
 PARIS = ZoneInfo("Europe/Paris")
 SCAN_WINDOWS = ((12 * 60, 13 * 60 + 40), (19 * 60, 22 * 60))
-FEE_RATE = Decimal("0.05")  # conservative public weather taker-fee estimate
+FEE_RATE = Decimal("0.05")  # fallback for older markets without a fee schedule
 MAX_ASK = Decimal("0.99")
 MIN_GAIN_EUR = Decimal("0.03")
 HTTP_TIMEOUT = 12
@@ -178,7 +178,8 @@ def eliminated_markets(event: dict, rounded_max: int) -> list[dict]:
     return result
 
 
-def quote_no(session: requests.Session, token: str, budget_usdc: Decimal) -> dict | None:
+def quote_no(session: requests.Session, token: str, budget_usdc: Decimal,
+             fee_rate: Decimal = FEE_RATE) -> dict | None:
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
@@ -206,7 +207,7 @@ def quote_no(session: requests.Session, token: str, budget_usdc: Decimal) -> dic
         paid = take * price
         shares += take
         cost += paid
-        fee += take * FEE_RATE * price * (1 - price)
+        fee += take * fee_rate * price * (1 - price)
         levels.append((price, take))
         remaining -= paid
         if remaining < Decimal("0.001"):

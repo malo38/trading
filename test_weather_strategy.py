@@ -49,6 +49,9 @@ class WeatherStrategyTests(unittest.TestCase):
             result = quote_no(None, token, Decimal('5'))
         self.assertEqual(result['cost_usdc'], Decimal('5'))
         self.assertGreater(result['payout_usdc'], result['cost_usdc'])
+        with patch('weather_strategy.get_json', return_value=book):
+            cheaper_fee = quote_no(None, token, Decimal('5'), Decimal('0.01'))
+        self.assertGreater(cheaper_fee['payout_usdc'], result['payout_usdc'])
 
     def test_settlement_requires_official_binary_result(self):
         market = {'closed': True, 'resolutionStatus': 'active', 'outcomePrices': '["0", "1"]'}

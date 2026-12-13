@@ -27,11 +27,19 @@ class WeatherDashboardTests(unittest.TestCase):
         lines = market_lines(event, 14)
         self.assertEqual(len(lines), 3)
         self.assertIn('⛔ **13 °C**', lines[0])
-        self.assertIn('OUI **< 1 %**', lines[0])
-        self.assertIn('NON **> 99 %**', lines[0])
-        self.assertIn('⚠️', lines[0])
+        self.assertIn('Cote momentanément indisponible', lines[0])
         self.assertIn('• **14 °C**', lines[1])
         self.assertIn('**≥ 15 °C**', lines[2])
+
+    def test_market_line_matches_polymarket_card_and_buy_buttons(self):
+        market = {'groupItemTitle': '11°C', 'outcomes': '["Yes", "No"]',
+                  'clobTokenIds': '["123", "456"]'}
+        quote = {'yes': Decimal('0.9855'), 'yes_ask': Decimal('0.990'),
+                 'no_ask': Decimal('0.019'), 'tick': Decimal('0.001')}
+        line = market_lines({'markets': [market]}, 10, {'123': quote})[0]
+        self.assertIn('98.6 %', line)
+        self.assertIn('OUI **99.0 ¢**', line)
+        self.assertIn('NON **1.9 ¢**', line)
 
     def test_embed_separates_official_max_from_forecast(self):
         now = datetime(2026, 12, 12, 5, tzinfo=timezone.utc)

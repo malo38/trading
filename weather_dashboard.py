@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import discord
@@ -13,7 +14,7 @@ import requests
 from weather_strategy import (PARIS, City, fetch_event, get_json, get_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
-from weather_odds import gamma_price, live_price, yes_no_percent, yes_token
+from weather_odds import cents, live_quote, percent, yes_token
 
 # Aviation Weather Center stationinfo coordinates, not city-centre coordinates.
 STATIONS = {
@@ -27,7 +28,7 @@ STATIONS = {
 CHANNEL_SLUGS = {"tokyo": "tokyo", "seoul": "seoul", "shanghai": "shanghai",
                  "paris": "paris", "london": "londres", "madrid": "madrid"}
 CATEGORY_NAME = "🌤️ MÉTÉO · VILLES"
-REFRESH_SECONDS = 10 * 60
+REFRESH_SECONDS = 30
 
 
 def forecast_peak(payload: dict, city: City, day) -> tuple[str, Decimal] | None:
@@ -62,7 +63,7 @@ def bracket_order(title: str) -> int:
 
 
 def market_lines(event: dict, rounded_max: int | None,
-                 live_odds: dict[str, Decimal] | None = None) -> list[str]:
+                 live_odds: dict[str, dict] | None = None) -> list[str]:
     lines = []
     for market in sorted(event.get("markets", []), key=lambda m: bracket_order(m.get("groupItemTitle", ""))):
         title = str(market.get("groupItemTitle") or "")
@@ -75,20 +76,29 @@ def market_lines(event: dict, rounded_max: int | None,
         if outcomes != ["Yes", "No"]:
             continue
         token = yes_token(market)
-        live = live_odds.get(token) if live_odds and token else None
-        price = live if live is not None else gamma_price(market)
-        if price is None:
-            continue
+        quote = live_odds.get(token) if live_odds and token else None
         below = "or below" in title
         higher = "or higher" in title
         bound = bracket_order(title)
         eliminated = rounded_max is not None and not higher and bound < rounded_max
         label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
         marker = "⛔" if eliminated else "•"
-        estimate = " ⚠️" if live is None else ""
-        yes, no = yes_no_percent(price)
-        lines.append(f"{marker} **{label}**  |  OUI **{yes}**  ·  NON **{no}**{estimate}")
+        if quote:
+            odds = (f"**{percent(quote['yes'])}** · Acheter OUI **{cents(quote['yes_ask'], quote['tick'])}** "
+                    f"· NON **{cents(quote['no_ask'], quote['tick'])}**")
+        else:
+            odds = "Cote momentanément indisponible"
+        lines.append(f"{marker} **{label}**  |  {odds}")
     return lines
+
+
+@lru_cache(maxsize=256)
+def cached_forecast(city: City, day, bucket: int):
+    _, lat, lon = STATIONS[city.station]
+    payload = get_json(requests.Session(), "https://api.open-meteo.com/v1/forecast",
+                       {"latitude": lat, "longitude": lon, "hourly": "temperature_2m",
+                        "timezone": city.zone, "forecast_days": 1})
+    return forecast_peak(payload, city, day)
 
 
 def collect_city(city: City, now: datetime) -> dict:
@@ -108,9 +118,9 @@ def collect_city(city: City, now: datetime) -> dict:
             if not token:
                 continue
             try:
-                price = live_price(session, market)
-                if price is not None:
-                    data["live_odds"][token] = price
+                quote = live_quote(session, market)
+                if quote is not None:
+                    data["live_odds"][token] = quote
                 consecutive_failures = 0
             except (requests.RequestException, ValueError):
                 consecutive_failures += 1
@@ -119,11 +129,7 @@ def collect_city(city: City, now: datetime) -> dict:
     except Exception as exc:
         data["errors"].append(f"Marché ou relevés : {str(exc)[:100]}")
     try:
-        _, lat, lon = STATIONS[city.station]
-        payload = get_json(session, "https://api.open-meteo.com/v1/forecast",
-                           {"latitude": lat, "longitude": lon, "hourly": "temperature_2m",
-                            "timezone": city.zone, "forecast_days": 1})
-        data["forecast"] = forecast_peak(payload, city, day)
+        data["forecast"] = cached_forecast(city, day, int(now.timestamp()) // 600)
     except Exception as exc:
         data["errors"].append(f"Prévision : {str(exc)[:100]}")
     return data
@@ -177,10 +183,9 @@ def make_embed(data: dict) -> discord.Embed:
                 embed.add_field(name=title if index == 0 else f"{title} (suite)",
                                 value=part, inline=False)
         embed.add_field(name="Lecture des cotes", value=(
-            "OUI / NON = pourcentages du marché Polymarket, tirés du carnet en direct. "
-            "⚠️ = prix indicatif Gamma lorsque le carnet est indisponible. "
-            "⛔ = case dépassée par le maximum officiel. "
-            "Le pourcentage affiché n'est pas forcément le prix d'achat : ouvre le marché pour vérifier l'offre."),
+            "Le % est la cote de la case sur Polymarket. OUI et NON en ¢ sont les meilleurs prix "
+            "d'achat du carnet au moment du relevé. — signifie qu'aucune offre utilisable "
+            "n'est affichée. ⛔ = case dépassée par le maximum officiel."),
             inline=False)
     else:
         embed.add_field(name="📊 Cotes Polymarket", value="Marché ou cotes indisponibles.", inline=False)
@@ -192,5 +197,8 @@ def make_embed(data: dict) -> discord.Embed:
     embed.add_field(name="Sources", value=" · ".join(links), inline=False)
     if data["errors"]:
         embed.add_field(name="⚠️ Donnée indisponible", value="\n".join(data["errors"])[:900], inline=False)
-    embed.set_footer(text=f"Mis à jour {paris:%d/%m %H:%M} (Paris) · Le pic prévu n'est pas le résultat officiel")
+    stamps = [quote["timestamp"] for quote in data.get("live_odds", {}).values()]
+    price_time = max(stamps).astimezone(PARIS) if stamps else None
+    fresh = f" · Carnet : {price_time:%H:%M:%S}" if price_time else " · Carnet indisponible"
+    embed.set_footer(text=f"Mis à jour {paris:%d/%m %H:%M} (Paris){fresh} · Les prix peuvent bouger")
     return embed

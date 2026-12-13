@@ -18,7 +18,7 @@ from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
 from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
                               in_window, market_date, parse_reports, quote_no,
                               rounded_celsius, verified_source)
-from weather_odds import gamma_price, live_price, yes_no_percent
+from weather_odds import cents, live_quote, percent
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
@@ -56,17 +56,24 @@ def inspect_city(city, now: datetime) -> list[dict]:
     rounded = rounded_celsius(highest["temperature"])
     candidates = []
     for item in eliminated_markets(event, rounded):
-        quote = quote_no(session, item["no_token"], Decimal("5"))
+        market = item["market"]
+        schedule = market.get("feeSchedule") or {}
+        if market.get("feesEnabled") and schedule.get("exponent") != 1:
+            continue  # Fee calculation would not be reliable for this market.
+        fee_rate = Decimal(str(schedule.get("rate", "0.05"))) if market.get("feesEnabled") else Decimal(0)
+        quote = quote_no(session, item["no_token"], Decimal("5"), fee_rate)
         if not quote or quote["payout_usdc"] - quote["cost_usdc"] < Decimal("0.03"):
             continue
         try:
-            displayed = live_price(session, item["market"])
+            displayed = live_quote(session, item["market"])
         except (requests.RequestException, ValueError):
             displayed = None
+        if displayed is None:
+            continue
         candidates.append({"city": city.name, "station": city.station, "day": day.isoformat(),
                            "event": event, "market": item["market"],
                            "max_temp": str(highest["temperature"]), "max_time": highest["time"],
-                           "rounded": rounded, "quote": quote, "displayed_yes": displayed})
+                           "rounded": rounded, "quote": quote, "displayed": displayed})
     return candidates
 
 
@@ -82,21 +89,17 @@ def alert_embed(candidate: dict) -> discord.Embed:
     embed.add_field(name="Pourquoi ?", value=(
         f"{candidate['station']} : **{candidate['max_temp']} °C** observés "
         f"à {obs:%H:%M} (Paris), soit **{candidate['rounded']} °C** après arrondi."), inline=False)
-    displayed = candidate.get("displayed_yes")
-    fallback = displayed is None
-    if fallback:
-        displayed = gamma_price(candidate["market"])
-    if displayed is not None:
-        yes, no = yes_no_percent(displayed)
-        odds = f"OUI **{yes}**  ·  NON **{no}**"
-        if fallback:
-            odds += " ⚠️ prix indicatif Gamma"
-        embed.add_field(name="Cote affichée sur le marché", value=odds, inline=False)
+    displayed = candidate["displayed"]
+    odds = (f"Case : **{percent(displayed['yes'])}**\n"
+            f"Acheter OUI : **{cents(displayed['yes_ask'], displayed['tick'])}** · "
+            f"Acheter NON : **{cents(displayed['no_ask'], displayed['tick'])}**")
+    embed.add_field(name="Cotes Polymarket", value=odds, inline=False)
     embed.add_field(name="Prix d'achat du NON", value=(
         f"**{quote['average_price'] * 100:.1f} ¢** par part pour un achat de 5 USDC dans le carnet.\n"
         f"Pour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
         "si le NON gagne et si le carnet reste identique."), inline=False)
-    embed.set_footer(text="Relevé et prix susceptibles de changer ou d'être corrigés · Aucun achat automatique")
+    seen = displayed["timestamp"].astimezone(PARIS)
+    embed.set_footer(text=f"Carnet relevé à {seen:%H:%M:%S} (Paris) · Prix susceptibles de changer · Aucun achat automatique")
     return embed
 
 
@@ -152,9 +155,13 @@ class WeatherBot(discord.Client):
         while not self.is_closed():
             try:
                 await self.ensure_city_channels()
-                for city in CITIES:
+                now = datetime.now(timezone.utc)
+                snapshots = await asyncio.gather(*(asyncio.to_thread(collect_city, city, now)
+                                                   for city in CITIES), return_exceptions=True)
+                for city, snapshot in zip(CITIES, snapshots):
                     try:
-                        snapshot = await asyncio.to_thread(collect_city, city, datetime.now(timezone.utc))
+                        if isinstance(snapshot, Exception):
+                            raise snapshot
                         embed = make_embed(snapshot)
                         channel_id = self.state["city_channels"][city.slug]
                         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)

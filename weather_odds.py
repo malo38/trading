@@ -12,7 +12,7 @@ from weather_strategy import get_json
 
 
 def percent(value: Decimal) -> str:
-    """Use the whole-percent presentation of Polymarket's market cards."""
+    """Format the market-card probability, retaining tenths near the ends."""
     if value <= 0:
         return "0 %"
     if value >= 1:
@@ -21,26 +21,17 @@ def percent(value: Decimal) -> str:
         return "< 1 %"
     if value > Decimal("0.99"):
         return "> 99 %"
-    return f"{(value * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)} %"
+    precision = Decimal("0.1") if value < Decimal("0.03") or value > Decimal("0.97") else Decimal("1")
+    number = f"{(value * 100).quantize(precision, rounding=ROUND_HALF_UP):f}"
+    return (number.rstrip("0").rstrip(".") if "." in number else number) + " %"
 
 
-def yes_no_percent(yes: Decimal) -> tuple[str, str]:
-    """Keep the displayed whole-percent sides complementary after rounding."""
-    if yes < Decimal("0.01"):
-        return percent(yes), percent(1 - yes)
-    if yes > Decimal("0.99"):
-        return percent(yes), percent(1 - yes)
-    yes_whole = int((yes * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    return f"{yes_whole} %", f"{100 - yes_whole} %"
-
-
-def gamma_price(market: dict) -> Decimal | None:
-    try:
-        values = json.loads(market["outcomePrices"])
-        value = Decimal(str(values[0]))
-        return value if len(values) == 2 and value.is_finite() and 0 <= value <= 1 else None
-    except (KeyError, TypeError, ValueError, InvalidOperation):
-        return None
+def cents(value: Decimal | None, tick: Decimal) -> str:
+    """Use the site's cent precision for the current tick size."""
+    if value is None or value >= Decimal("0.999"):
+        return "—"
+    places = max(0, -tick.as_tuple().exponent - 2)
+    return f"{value * 100:.{places}f} ¢"
 
 
 def yes_token(market: dict) -> str | None:
@@ -72,7 +63,7 @@ def displayed_price(book: dict, last_trade: Decimal | None = None) -> Decimal | 
         return None
 
 
-def live_price(session: requests.Session, market: dict) -> Decimal | None:
+def live_quote(session: requests.Session, market: dict) -> dict | None:
     token = yes_token(market)
     if not token:
         return None
@@ -85,13 +76,23 @@ def live_price(session: requests.Session, market: dict) -> Decimal | None:
         return None
     if abs((datetime.now(timezone.utc) - stamp).total_seconds()) > 90:
         return None
-    price = displayed_price(book)
-    if price is not None:
-        return price
-    # A missing side or a wide spread needs the last transaction, not a midpoint.
-    trade = get_json(session, "https://clob.polymarket.com/last-trade-price",
-                     {"token_id": token})
+    # CLOB includes the last price in /book; this is also the site's wide-spread fallback.
     try:
-        return displayed_price(book, Decimal(str(trade["price"])))
+        last = Decimal(str(book["last_trade_price"]))
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        last = None
+    price = displayed_price(book, last)
+    if price is None:
+        return None
+    try:
+        bid = max(Decimal(str(level["price"])) for level in book["bids"]
+                  if Decimal(str(level["size"])) > 0)
+        ask = min(Decimal(str(level["price"])) for level in book["asks"]
+                  if Decimal(str(level["size"])) > 0)
+        tick = Decimal(str(book["tick_size"]))
+        if not (0 < tick < 1 and 0 <= bid <= ask <= 1):
+            return None
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return None
+    return {"yes": price, "yes_ask": ask, "no_ask": 1 - bid,
+            "tick": tick, "timestamp": stamp}

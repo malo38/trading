@@ -14,10 +14,10 @@ Le relevé ou le carnet peuvent être corrigés ou changer après une alerte. L'
 
 ## Discord
 
-- `alertes-cotes` : alerte avec relevé, pourcentages OUI/NON, prix d'achat du NON et lien du marché.
+- `alertes-cotes` : alerte avec relevé, pourcentage de la case, meilleurs prix d'achat OUI et NON, et lien du marché.
 - `meteo-tokyo`, `meteo-seoul`, `meteo-shanghai`, `meteo-paris`, `meteo-londres` et `meteo-madrid` : un tableau par ville dans la catégorie `🌤️ MÉTÉO · VILLES`.
 
-Chaque tableau est un seul message actualisé toutes les dix minutes, toute la journée. Il affiche l'heure locale, le dernier METAR ordinaire et le maximum observé à la station mentionnée dans les règles du marché, puis le pic horaire prévu par Open-Meteo au voisinage de cette station. Les pourcentages OUI/NON sont calculés depuis le carnet CLOB comme sur Polymarket : milieu du meilleur achat et de la meilleure vente, ou dernier échange lorsque l'écart dépasse 10 centimes. Une case marquée ⚠️ reprend le prix indicatif Gamma lorsque le carnet est indisponible. Les cases sous le maximum déjà observé sont repérées. La prévision et les cotes sont indicatives : le résultat officiel dépend des METAR et les prix d'achat réels dépendent des offres disponibles au moment de l'achat.
+Chaque tableau est un seul message actualisé environ toutes les 30 à 60 secondes, toute la journée. Il affiche l'heure locale, le dernier METAR ordinaire et le maximum observé à la station mentionnée dans les règles du marché, puis le pic horaire prévu par Open-Meteo au voisinage de cette station. La prévision est mise en cache dix minutes. Chaque case montre le pourcentage du marché et les meilleurs prix d'achat OUI/NON en centimes, tirés du carnet CLOB. Le pourcentage est le milieu du meilleur achat et de la meilleure vente, ou le dernier échange lorsque l'écart dépasse 10 centimes. Une cote indisponible n'est pas remplacée par un prix Gamma potentiellement périmé. Les cases sous le maximum déjà observé sont repérées. L'heure du carnet figure en bas du message. Les prix peuvent changer entre deux actualisations : seul le site Polymarket montre la cote courante au moment de la décision.
 
 ## Railway
 
