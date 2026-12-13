@@ -16,6 +16,7 @@ from weather_strategy import get_json, rounded_celsius
 FORECAST_MARGIN = Decimal("0.05")
 OBSERVED_MARGIN = Decimal("0.01")
 MODEL = "icon_seamless"
+MARKET_BRACKET = re.compile(r"(-?\d+)°C(?: or (below|higher))?")
 
 
 @lru_cache(maxsize=48)
@@ -73,9 +74,17 @@ def remaining_maxima(payload, city, day, last_report, high):
     return counts if sum(counts.values()) >= 20 else None
 
 
+def in_bracket(degree, bound, kind):
+    if kind == "higher":
+        return degree >= bound
+    if kind == "below":
+        return degree <= bound
+    return degree == bound
+
+
 def chance(title, side, observed, maxima):
     """Return (probability, agreeing members, total); zero members indicates a METAR implication."""
-    match = re.fullmatch(r"(-?\d+)°C(?: or (below|higher))?", title)
+    match = MARKET_BRACKET.fullmatch(title)
     if not match or observed is None or side not in ("OUI", "NON"):
         return None
     bound, kind = int(match[1]), match[2]
@@ -87,7 +96,7 @@ def chance(title, side, observed, maxima):
         return None
     hits = 0
     for degree, count in maxima.items():
-        inside = degree >= bound if kind == "higher" else degree <= bound if kind == "below" else degree == bound
+        inside = in_bracket(degree, bound, kind)
         if inside == (side == "OUI"):
             hits += count
     total = sum(maxima.values())

@@ -8,10 +8,13 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import requests
+
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
 from discord_app import WeatherBot
-from position_tracking import entered_position, exit_analysis, holding, position_embed, record_sale, weather_notice
+from position_tracking import (entered_position, exit_analysis, forecast_change, holding, position_embed,
+                               position_forecast, record_sale, weather_notice)
 from position_ui import AlertView, PositionView, alert_summary
 from weather_alert_card import AlertReading
 from weather_strategy import CITIES, market_date
@@ -85,6 +88,54 @@ class SalesTests(unittest.TestCase):
         self.assertIsNone(weather_notice(pos, snap))
 
 
+class ForecastChangeTests(unittest.TestCase):
+    def test_exact_and_threshold_markets_for_both_sides(self):
+        for title, old, new, observed, oui_direction, projected in (
+                ("12°C", "12.3", "12.7", "12", "contre ton pari", 13),
+                ("12°C", "11.4", "11.9", "10", "dans ton sens", 12),
+                ("12°C", "12.9", "12.7", "11", "dans ton sens", 13),
+                ("12°C or higher", "11.3", "11.5", "10", "dans ton sens", 12),
+                ("12°C or below", "12.7", "12.3", "11", "dans ton sens", 12),
+                ("-2°C", "-2.6", "-2.5", "-3", "dans ton sens", -2)):
+            for side in ("OUI", "NON"):
+                with self.subTest(title=title, side=side, new=new):
+                    pos = dict(city="Madrid", side=side, market_title=title)
+                    result = forecast_change(pos, dict(temperature=old, when="15 h"),
+                                             dict(temperature=new, when="16 h"), Decimal(observed))
+                    reverse = "contre ton pari" if oui_direction == "dans ton sens" else "dans ton sens"
+                    self.assertIn(oui_direction if side == "OUI" else reverse, result)
+                    self.assertIn(f"Maximum projeté **{projected} °C**", result)
+
+    def test_changes_below_observed_max_and_hour_only_are_neutral(self):
+        pos = dict(city="Madrid", side="OUI", market_title="12°C")
+        prev = dict(temperature="10.2", when="15 h")
+        notice = forecast_change(pos, prev, dict(temperature="11.9", when="15 h"), Decimal(12))
+        self.assertIn("Même effet pour ton pari", notice)
+        self.assertIn("Maximum projeté **12 °C**", notice)
+        notice = forecast_change(pos, prev, dict(prev, when="16 h"), Decimal(12))
+        self.assertIn("Seule l’heure du pic change", notice)
+        self.assertIn("15 h → 16 h", notice)
+
+    def test_source_is_shared_with_dashboard_and_skips_irrelevant_or_missing_data(self):
+        city = CITIES[-1]
+        now = datetime(2026, 12, 13, 13, tzinfo=timezone.utc)
+        day = market_date(city, now)
+        pos = new_position(now)
+        with patch("position_tracking.cached_forecast") as fetch:
+            for market, won, since, observed in (
+                    ({"closed": True}, None, now, 12), ({}, False, now, 12), ({}, None, now, None),
+                    ({}, None, now, 13), ({}, None, now.replace(hour=23), 12)):
+                high = Decimal(observed) if observed is not None else None
+                self.assertIsNone(position_forecast(pos, city, day, since, market, won, high))
+            fetch.assert_not_called()
+            fetch.return_value = ("16 h", Decimal("12.70"), now)
+            self.assertEqual(position_forecast(pos, city, day, now, {}, None, Decimal(12)),
+                             {"temperature": "12.7", "when": "16 h"})
+            fetch.assert_called_once_with(city, day, int(now.timestamp()) // 600)
+            fetch.side_effect = requests.Timeout()
+            self.assertIsNone(position_forecast(pos, city, day, now, {}, None, Decimal(12)))
+
+
 class InteractionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = datetime.now(timezone.utc)
@@ -97,6 +148,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
                                    position_locks=defaultdict(asyncio.Lock), channel=AsyncMock(return_value=self.channel),
                                    ensure_positions_channel=AsyncMock(return_value=self.channel))
         self.bot.send_once = WeatherBot.send_once.__get__(self.bot)
+        self.bot.notify_forecast_change = WeatherBot.notify_forecast_change.__get__(self.bot)
         self.bot.update_position = AsyncMock()
         save = patch("discord_app.save_state")
         save.start()
@@ -104,6 +156,58 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
 
     async def watch_scan(self, readings):
         await WeatherBot.check_price_watches(self.bot, readings, self.now)
+
+    async def test_open_position_notifies_once_per_revision_across_refreshes_and_restarts(self):
+        base = dict(now=self.now, won=None, market={}, exit=None, observed=Decimal(12), displayed=None)
+        old = {"temperature": "12.3", "when": "15 h"}
+        new = {"temperature": "12.7", "when": "16 h"}
+        message = self.channel.get_partial_message.return_value
+        message.edit = AsyncMock()
+        with patch("discord_app.position_snapshot", side_effect=[
+                dict(base, forecast=peak) for peak in (old, None, new, new, old)]):
+            await WeatherBot.update_position(self.bot, "p", self.pos)
+            self.channel.send.assert_not_awaited()
+            self.assertIn("12,3 °C", message.edit.await_args.kwargs["embed"].description)
+            await WeatherBot.update_position(self.bot, "p", self.pos)
+            self.assertEqual(self.pos["last_forecast"], old)
+            await WeatherBot.update_position(self.bot, "p", self.pos)
+            notice = self.channel.send.await_args.args[0]
+            for label in ("<@19>", "Madrid · OUI sur 12 °C", "12,3 → 12,7 °C", "15 h → 16 h",
+                          "contre ton pari", "Maximum projeté **13 °C**", message.jump_url):
+                self.assertIn(label, notice)
+            self.bot.state = json.loads(json.dumps(self.state))
+            restored = self.bot.state["positions"]["p"]
+            await WeatherBot.update_position(self.bot, "p", restored)
+            self.channel.send.assert_awaited_once()
+            await WeatherBot.update_position(self.bot, "p", restored)
+            self.assertIn("dans ton sens", self.channel.send.await_args.args[0])
+            self.assertEqual(self.channel.send.await_count, 2)
+
+    async def test_pending_revision_is_recovered_before_comparing_next_forecast(self):
+        old = {"temperature": "12.7", "when": "15 h"}
+        later = dict(old, when="16 h")
+        self.pos["last_forecast"] = old
+        self.channel.send.side_effect = TimeoutError()
+        snap = dict(forecast=later, observed=Decimal(12))
+        with self.assertRaises(TimeoutError):
+            await self.bot.notify_forecast_change(self.channel, self.pos, snap, "lien")
+        restored = json.loads(json.dumps(self.pos))
+        content = restored["forecast_notice"]["content"]
+        self.assertIn("Seule l’heure du pic change", content)
+        async def history(**kwargs):
+            yield SimpleNamespace(author=self.bot.user, content=content)
+        self.channel.history = history
+        await self.bot.notify_forecast_change(self.channel, restored, snap, "lien")
+        self.channel.send.assert_awaited_once()
+        self.assertIs(restored["forecast_notice"], True)
+
+    async def test_closed_position_never_checks_for_forecast_changes(self):
+        self.pos["status"] = "closed"
+        with patch("discord_app.position_snapshot") as snapshot:
+            await WeatherBot.update_position(self.bot, "p", self.pos)
+            snapshot.assert_not_called()
+        self.channel.send.assert_not_awaited()
+
 
     async def test_threshold_uses_chosen_side_expires_and_delivers_once(self):
         user = interaction(19)

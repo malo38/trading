@@ -12,9 +12,9 @@ import discord
 import requests
 
 from weather_alert_card import market_label, number
-from weather_dashboard import STATIONS
+from weather_dashboard import STATIONS, cached_forecast
 from weather_odds import live_quote, percent
-from weather_probability import chance, market_fee
+from weather_probability import MARKET_BRACKET, chance, in_bracket, market_fee
 from weather_strategy import (CITIES, fetch_event, metar_text, parse_reports,
                               quote_sell, rounded_celsius, settled_no, verified_source)
 
@@ -111,6 +111,59 @@ def weather_notice(position, snapshot):
             f" · Max METAR **{high}** · {position['side']} {verdict} selon le relevé de {city.station}.")
 
 
+def position_forecast(position, city, day, now, market, won, observed):
+    if (won is not None or market.get("closed") or observed is None
+            or now.astimezone(ZoneInfo(city.zone)).date() != day
+            or chance(position["market_title"], position["side"], rounded_celsius(observed), None) is not None):
+        return None
+    try:
+        peak = cached_forecast(city, day, int(now.timestamp()) // 600)
+    except (requests.RequestException, ValueError):
+        return None
+    if peak:
+        return {"temperature": format(peak[1].normalize(), "f"), "when": peak[0]}
+    return None
+
+
+def forecast_change(position, previous, current, observed):
+    """Compare two model peaks against the same observed high and market rules."""
+    side, title = position["side"], position["market_title"]
+    match = MARKET_BRACKET.fullmatch(title)
+    if not match or side not in ("OUI", "NON"):
+        return None
+    bound, kind = int(match[1]), match[2]
+    old, new = Decimal(previous["temperature"]), Decimal(current["temperature"])
+
+    def fit(peak):
+        high = max(peak, observed)
+        inside = in_bracket(rounded_celsius(high), bound, kind)
+        if kind == "higher":
+            margin = high - bound
+        elif kind == "below":
+            margin = bound - high
+        else:
+            margin = -abs(high - bound)
+        return (inside, margin) if side == "OUI" else (not inside, -margin)
+
+    before, after = fit(old), fit(new)
+    if new == old:
+        direction = "⚪ Seule l’heure du pic change"
+    elif after > before:
+        direction = "🟢 Ça va dans ton sens"
+    elif after < before:
+        direction = "🔴 Ça va contre ton pari"
+    else:
+        direction = "⚪ Même effet pour ton pari"
+    temps = number(new) if new == old else f"{number(old)} → {number(new)}"
+    times = current["when"]
+    if times != previous["when"]:
+        times = f"{previous['when']} → {times}"
+    projected = rounded_celsius(max(new, observed))
+    return (f"🔭 **{position['city']} · {side} sur {market_label(title)}**\n"
+            f"Pic prévu **{temps} °C** · **{times}** à {position['city']} (Open-Meteo)\n"
+            f"**{direction}** · Maximum projeté **{projected} °C**")
+
+
 def exit_analysis(position: dict, sell_quote: dict | None) -> dict | None:
     if sell_quote is None:
         return None
@@ -161,7 +214,8 @@ def position_snapshot(position: dict) -> dict:
         observed = max((r["temperature"] for r in reports if datetime.fromisoformat(r["time"]) <= now), default=None)
     except (requests.RequestException, ValueError):
         pass
-    return {"market": market, "event": event, "displayed": displayed, "sell": sell,
+    forecast = position_forecast(position, city, day, now, market, won, observed)
+    return {"market": market, "event": event, "displayed": displayed, "sell": sell, "forecast": forecast,
             "exit": exit_analysis(position, sell), "sell_issue": sell_issue, "won": won, "observed": observed, "now": now}
 
 
@@ -248,6 +302,9 @@ def position_embed(position: dict, snapshot: dict | None = None,
         odds = "indisponible" if yes is None else f"**{percent(yes if side == 'OUI' else 1 - yes).replace('.', ',')}**"
         lines.extend(("", f"🌡️ Max atteint {high} · METAR {STATIONS[city.station][0]}",
                       f"📊 Cote du {side} {odds} · Polymarket"))
+        if snapshot and (forecast := snapshot.get("forecast")):
+            lines.append(f"🔭 Pic prévu **{number(Decimal(forecast['temperature']))} °C**"
+                         f" · **{forecast['when']}** · Open-Meteo")
     if now:
         local = now.astimezone(ZoneInfo(city.zone))
         clock = local.strftime("%d/%m · %H h %M" if closed else "%H h %M")
