@@ -6,6 +6,9 @@ from decimal import Decimal
 
 import discord
 
+from position_tracking import holding
+from weather_alert_card import number
+
 
 class EntryModal(discord.ui.Modal):
     def __init__(self, app, alert_id: str):
@@ -27,17 +30,38 @@ class EntryModal(discord.ui.Modal):
                                       str(self.amount.value), str(self.price.value), str(self.shares.value))
 
 
-class CloseModal(discord.ui.Modal):
-    def __init__(self, app, position_id: str):
-        super().__init__(title="J'ai vendu / encaissé")
+class SaleModal(discord.ui.Modal):
+    def __init__(self, app, position, partial):
+        super().__init__(title="J’ai vendu une partie" if partial else "J’ai vendu / encaissé")
         self.app = app
-        self.position_id = position_id
-        self.proceeds = discord.ui.TextInput(label="Montant réellement récupéré (USDC)",
-                                             placeholder="Ex. 6,20", max_length=15)
+        self.position_id = position["id"]
+        self.revision = len(position.get("partial_sales", []))
+        self.quantity = None
+        if partial:
+            self.quantity = discord.ui.TextInput(label="Parts vendues ou % des parts restantes",
+                                                placeholder="Ex. 2,5 ou 50 %", max_length=20)
+            self.add_item(self.quantity)
+        self.proceeds = discord.ui.TextInput(label="Net récupéré pour cette vente (USDC)",
+                                            placeholder="Ex. 1,20", max_length=15)
         self.add_item(self.proceeds)
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.app.register_closed(interaction, self.position_id, str(self.proceeds.value))
+    async def on_submit(self, interaction):
+        quantity = self.quantity.value if self.quantity is not None else None
+        await self.app.register_sale(interaction, self.position_id, quantity, self.proceeds.value, self.revision)
+
+
+class PriceWatchModal(discord.ui.Modal):
+    def __init__(self, app, alert_id, current):
+        super().__init__(title="Préviens-moi à ce prix")
+        self.app = app
+        self.alert_id = alert_id
+        self.price = discord.ui.TextInput(label="Prix maximum en ¢ · 0 pour annuler",
+                                          default=number(Decimal(current) * 100) if current else None,
+                                          placeholder="Ex. 45 ou 45,5", max_length=12)
+        self.add_item(self.price)
+
+    async def on_submit(self, interaction):
+        await self.app.register_price_watch(interaction, self.alert_id, self.price.value)
 
 
 def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
@@ -62,11 +86,20 @@ def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
         wins = sum(a.get("won") is True for a in alerts)
         losses = sum(a.get("won") is False for a in alerts)
         lines.append(f"{label} · Réussites : {wins} · Échecs : {losses} · En attente : {len(alerts) - wins - losses}")
-    sales = [p for p in state.get("positions", {}).values()
-             if p["owner_id"] == user_id and p["status"] == "closed"]
+    sales = 0
+    net = Decimal(0)
+    for position in state.get("positions", {}).values():
+        if position["owner_id"] != user_id:
+            continue
+        partials = position.get("partial_sales", [])
+        sales += len(partials)
+        if position["status"] == "closed":
+            sales += 1
+            net += Decimal(position["actual_proceeds_usdc"]) - Decimal(position["amount_usdc"])
+        elif partials:
+            net += holding(position).realized
     if sales:
-        net = sum(Decimal(p["actual_proceeds_usdc"]) - Decimal(p["amount_usdc"]) for p in sales)
-        lines.append(f"\n**Tes ventes déclarées ({len(sales)})** · Résultat total : **{net:+.2f} USDC**")
+        lines.append(f"\n**Tes ventes déclarées ({sales})** · Résultat total : **{net:+.2f} USDC**")
     else:
         lines.append("\nTu n’as encore déclaré aucune vente.")
     return "\n".join(lines)
@@ -89,6 +122,9 @@ class AlertView(discord.ui.View):
         estimate = discord.ui.Button(label="Chances et prix max", custom_id=f"weather:estimate:{alert_id}")
         estimate.callback = self.estimate
         self.add_item(estimate)
+        watch = discord.ui.Button(label="Préviens-moi à ce prix", emoji="🔔", custom_id=f"weather:watch:{alert_id}")
+        watch.callback = self.watch
+        self.add_item(watch)
         self.app = app
         self.alert_id = alert_id
 
@@ -97,6 +133,15 @@ class AlertView(discord.ui.View):
             await interaction.response.send_message("Cette alerte n'est plus suivie.", ephemeral=True)
             return
         await interaction.response.send_modal(EntryModal(self.app, self.alert_id))
+
+    async def watch(self, interaction):
+        alert = self.app.state.get("alerts", {}).get(self.alert_id)
+        if not alert:
+            await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
+            return
+        key = f"{interaction.user.id}:{alert['token']}"
+        watch = self.app.state.get("price_watches", {}).get(key, {})
+        await interaction.response.send_modal(PriceWatchModal(self.app, self.alert_id, watch.get("target")))
 
     async def estimate(self, interaction: discord.Interaction):
         await self.app.show_estimate(interaction, self.alert_id)
@@ -116,10 +161,19 @@ class PositionView(discord.ui.View):
                                    custom_id=f"weather:close:{position_id}")
         close.callback = self.close
         self.add_item(close)
+        partial = discord.ui.Button(label="J’ai vendu une partie", custom_id=f"weather:partial:{position_id}")
+        partial.callback = self.partial
+        self.add_item(partial)
         self.app = app
         self.position_id = position_id
 
-    async def close(self, interaction: discord.Interaction):
+    async def partial(self, interaction):
+        await self.open_sale(interaction, partial=True)
+
+    async def close(self, interaction):
+        await self.open_sale(interaction, partial=False)
+
+    async def open_sale(self, interaction, partial):
         position = self.app.state.get("positions", {}).get(self.position_id)
         if position is None or position["status"] != "open":
             await interaction.response.send_message("Cette position est déjà clôturée.", ephemeral=True)
@@ -127,4 +181,4 @@ class PositionView(discord.ui.View):
         if position["owner_id"] != interaction.user.id:
             await interaction.response.send_message("Seule la personne qui suit cette position peut la clôturer.", ephemeral=True)
             return
-        await interaction.response.send_modal(CloseModal(self.app, self.position_id))
+        await interaction.response.send_modal(SaleModal(self.app, position, partial))

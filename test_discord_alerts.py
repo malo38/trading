@@ -79,6 +79,7 @@ class AlertTests(unittest.TestCase):
             channel.send.return_value = Mock(id=32, created_at=datetime.now(timezone.utc))
             bot.channel = AsyncMock(return_value=channel)
             bot.refresh_alert_prices = AsyncMock()
+            bot.check_price_watches = AsyncMock()
             bot.live_cards = {}
             with (patch("discord_app.CITIES", [CITIES[-1]]),
                   patch("discord_app.inspect_city", return_value=([yes, no], {})),
@@ -190,7 +191,7 @@ class AlertTests(unittest.TestCase):
                     changes = msg.edit.await_args.kwargs
                     view = changes["view"]
                     self.assertEqual([b.label for b in view.children],
-                                     ["Oui, je l'ai prise", "Non, je passe", "Bilan", "Chances et prix max"])
+                                     ["Oui, je l'ai prise", "Non, je passe", "Bilan", "Chances et prix max", "Préviens-moi à ce prix"])
                     msg.components = [Mock(children=view.children)]
                     msg.embeds = [changes["embed"]]
                 self.assertEqual(messages[0].embeds[0].to_dict(), old.to_dict())
