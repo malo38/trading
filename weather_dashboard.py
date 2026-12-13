@@ -14,7 +14,7 @@ import requests
 from weather_strategy import (City, fetch_event, get_json, get_text,
                               market_date, parse_reports, rounded_celsius,
                               verified_source)
-from weather_odds import cents, live_quote, percent, yes_token
+from weather_odds import cents, live_quote, market_label, percent, temperature, yes_token
 
 # Aviation Weather Center stationinfo coordinates, not city-centre coordinates.
 STATIONS = {
@@ -82,18 +82,17 @@ def market_lines(event: dict, rounded_max: int | None,
             continue
         token = yes_token(market)
         quote = live_odds.get(token) if live_odds and token else None
-        below = "or below" in title
         higher = "or higher" in title
         bound = bracket_order(title)
         eliminated = rounded_max is not None and not higher and bound < rounded_max
-        label = (f"≤ {bound} °C" if below else f"≥ {bound} °C" if higher else f"{bound} °C")
+        label = market_label(title)
         if preview:
             if quote and not eliminated:
                 rows.append((quote["yes"], f"{label} · **{percent(quote['yes'])}**"))
             continue
         marker = "⛔" if eliminated else "•"
-        odds = (f"{percent(quote['yes'])} · OUI {cents(quote['yes_ask'], quote['tick'])} "
-                f"· NON {cents(quote['no_ask'], quote['tick'])}" if quote else "Cote indisponible")
+        odds = (f"{percent(quote['yes'])} · acheter OUI {cents(quote['yes_ask'], quote['tick'])} "
+                f"· acheter NON {cents(quote['no_ask'], quote['tick'])}" if quote else "Cote indisponible")
         rows.append((0, f"{marker} **{label}** · {odds}"))
     if preview:
         rows = sorted(rows, key=lambda row: row[0], reverse=True)[:3]
@@ -155,19 +154,26 @@ def make_embed(data: dict) -> discord.Embed:
         highest = max(report["temperature"] for report in reports)
         rounded = rounded_celsius(highest)
         seen = datetime.fromisoformat(latest["time"]).astimezone(zone)
-        lines.append(f"Dernier relevé · **{latest['temperature']} °C** à {seen:%H:%M}")
-        rounding = f" (arrondi à {rounded} °C)" if highest != rounded else ""
-        lines.append(f"Max observé · **{highest} °C**{rounding}")
+        lines.append(f"À {seen:%H:%M}, la station a mesuré **{temperature(latest['temperature'])}**.")
+        rounding = f" ({rounded} °C après l’arrondi du marché)" if highest != rounded else ""
+        lines.append(f"Le maximum mesuré depuis minuit est de **{temperature(highest)}**{rounding}.")
     else:
-        lines.append("Relevés du jour indisponibles.")
+        lines.append("La station n’a pas encore fourni de relevé utilisable pour cette journée.")
     peak = data["forecast"]
-    lines.append(f"Pic prévu · **{peak[1]} °C** vers {peak[0]}" if peak else "Pic prévu indisponible.")
+    if peak:
+        lines.append(f"**Prévision météo** · Open-Meteo prévoit un maximum de **{temperature(peak[1])}** vers {peak[0]}.")
+        if reports and peak[1] < highest:
+            lines.append("La station a déjà dépassé cette prévision.")
+    else:
+        lines.append("La prévision du maximum est indisponible pour le moment.")
     embed = discord.Embed(title=f"🌤️ {city.name} · {data['day']:%d/%m} · {local:%H:%M} sur place",
                           description="\n".join(lines), color=discord.Color.blue())
     if event:
         embed.url = f"https://polymarket.com/event/{event['slug']}"
     odds = market_lines(event, rounded, data.get("live_odds"), preview=True) if event else []
-    embed.add_field(name="Cotes OUI les plus élevées", value="\n".join(odds) or "Indisponibles.", inline=False)
+    market_intro = "Voici les températures encore possibles les mieux cotées sur Polymarket."
+    embed.add_field(name="Que pense le marché ?", value=(market_intro + "\n" + "\n".join(odds)
+                    if odds else "Les cotes des températures encore possibles sont indisponibles."), inline=False)
     embed.set_footer(text=f"{STATIONS[city.station][0]} ({city.station}) · Prévision Open-Meteo")
     return embed
 
@@ -192,5 +198,9 @@ class CityOddsView(discord.ui.View):
         local = data["now"].astimezone(ZoneInfo(data["city"].zone))
         embed = discord.Embed(title=f"{data['city'].name} · Cotes du {local:%d/%m à %H:%M}",
                               description="\n".join(lines) or "Cotes indisponibles.")
-        embed.set_footer(text="Heure locale · ⛔ température dépassée · — prix indisponible")
+        embed.add_field(name="Comment lire une ligne ?",
+                        value="Le % est la cote que donne le marché à cette température. "
+                              "Les deux prix sont en centimes par part. OUI gagne si la température correspond "
+                              "à la case. NON gagne dans les autres cas.", inline=False)
+        embed.set_footer(text="Heure locale · ⛔ maximum déjà dépassé pour cette case · — prix indisponible")
         await interaction.response.send_message(embed=embed, ephemeral=True)

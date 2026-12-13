@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 import discord
 import requests
 
-from weather_odds import live_quote, market_label, money, percent, price_label
+from weather_odds import live_quote, market_label, money, net_result, percent, price_label, temperature, winning_condition
 from weather_probability import market_fee
 from weather_strategy import (CITIES, PARIS, fetch_event, get_text, parse_reports,
                               quote_sell, settled_no, verified_source)
@@ -107,40 +107,48 @@ def position_embed(position: dict, snapshot: dict | None = None,
               f"{position['side']} sur {market_label(position['market_title'])}",
         url=f"https://polymarket.com/event/{position['event_slug']}",
         color=discord.Color.dark_grey() if closed else discord.Color.blue())
-    lines = [f"Mise · **{money(amount)}** à {price_label(price)} par part"]
+    day = f" du {date.fromisoformat(position['day']):%d/%m}" if position.get("day") else ""
+    entry = f"Pour ce pari{day}, tu as payé **{money(amount)}** au total, à {price_label(price)} par part."
+    embed.description = entry if closed or (snapshot and snapshot["won"] is not None) else (
+        winning_condition(position["market_title"], position["side"]) + "\n" + entry)
     if closed:
         proceeds = Decimal(position["actual_proceeds_usdc"])
-        lines.append(f"Récupéré · **{money(proceeds)}**")
-        lines.append(f"Résultat réel · **{money(proceeds - amount, signed=True)}**")
+        embed.add_field(name="Ce que tu as réellement récupéré",
+                        value=f"Tu as déclaré **{money(proceeds)}** encaissés. "
+                              f"Ton résultat sur ta mise est **{net_result(proceeds - amount)}**.", inline=False)
     elif snapshot and snapshot["won"] is not None:
         payout = shares if snapshot["won"] else Decimal(0)
-        lines.append("🏁 Pari gagné" if snapshot["won"] else "🏁 Pari perdu")
-        lines.append(f"À l’échéance · ≈ **{money(payout)}** (net **{money(payout - amount, signed=True)}**)")
+        embed.add_field(name="🏁 Pari gagné" if snapshot["won"] else "🏁 Pari perdu",
+                        value=f"Le montant au règlement est estimé à **{money(payout)}** au total, "
+                              f"soit **{net_result(payout - amount)}** sur ta mise. "
+                              "Une fois le montant vérifié, tu peux enregistrer ton résultat.", inline=False)
     elif snapshot and snapshot["market"].get("closed"):
-        lines.append("Marché fermé · résultat en attente.")
+        embed.add_field(name="Le marché est fermé", value="Les ventes sont terminées. "
+                        "Ta fiche affichera le résultat dès sa publication.", inline=False)
     else:
         analysis = snapshot["exit"] if snapshot else None
         if analysis is None:
-            reason = (snapshot.get("sell_issue") if snapshot else error) or "Prix indisponible."
-            lines.append(f"Revente · {reason}")
+            reason = (snapshot.get("sell_issue") if snapshot else error) or "Prix de vente indisponible."
+            resale = f"{reason} Le bot ne peut pas estimer combien tu récupérerais maintenant."
         else:
-            profit = analysis["profit"]
-            label = "Bénéfice estimé" if profit > 0 else "Perte estimée" if profit < 0 else "Résultat estimé"
-            lines.append(f"Revente après frais · ≈ **{money(analysis['proceeds'])}**")
-            lines.append(f"{label} · **{money(profit, signed=True)}**")
+            resale = (f"Tu récupérerais environ **{money(analysis['proceeds'])}** au total après frais. "
+                      f"Par rapport à ta mise, cela représente **{net_result(analysis['profit'])}**.")
             if analysis["review_sale"]:
-                lines.append("🔔 Revente à examiner")
-        lines.append(f"Si le pari gagne · ≈ {money(shares)} (net {money(shares - amount, signed=True)})")
-    embed.description = "\n".join(lines)
+                resale += "\n🔔 **Revente à examiner** · le gain estimé atteint au moins 20 % de ta mise et 0,50 USDC."
+        embed.add_field(name="Si tu revends tout maintenant", value=resale, inline=False)
+        embed.add_field(name="Si tu gardes le pari jusqu’au résultat",
+                        value=f"S’il gagne, tu récupérerais environ **{money(shares)}** au total "
+                              f"(**{net_result(shares - amount)}**). "
+                              f"S’il perd, tu perds ta mise de {money(amount)}.", inline=False)
     if snapshot and not closed:
         footer = []
         displayed = snapshot["displayed"]
         if displayed:
             chosen = displayed["yes"] if position["side"] == "OUI" else 1 - displayed["yes"]
-            footer.append(f"Cote {position['side']} {percent(chosen)}")
+            footer.append(f"Cote du {position['side']} sur Polymarket {percent(chosen)}")
         if snapshot["observed"] is not None:
-            footer.append(f"Max observé {snapshot['observed']} °C")
+            footer.append(f"Maximum mesuré {temperature(snapshot['observed'])}")
         checked = snapshot["now"].astimezone(PARIS)
-        footer.append(f"{checked:%d/%m %H:%M} (Paris)")
+        footer.append(f"Actualisé le {checked:%d/%m à %H:%M} (Paris)")
         embed.set_footer(text=" · ".join(footer))
     return embed
