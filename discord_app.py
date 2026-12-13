@@ -9,8 +9,8 @@ import re
 import tempfile
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,8 +19,8 @@ import requests
 
 from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
                                STATIONS, cached_forecast, collect_city, make_embed)
-from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, get_text,
-                              market_date, parse_reports, quote_buy, quote_no,
+from weather_strategy import (CITIES, PARIS, observed_markets, fetch_event, get_text,
+                              market_date, parse_reports, quote_buy, settled_no,
                               rounded_celsius, verified_source)
 from weather_odds import cents, live_quote, percent, yes_token
 from position_tracking import entered_position, position_embed, position_snapshot
@@ -81,14 +81,14 @@ def inspect_city(city, now: datetime) -> list[dict]:
     highest = max(reports, key=lambda report: report["temperature"]) if reports else None
     rounded = rounded_celsius(highest["temperature"]) if highest else None
     candidates = []
-    for item in eliminated_markets(event, rounded) if rounded is not None else []:
+    for item in observed_markets(event, rounded) if rounded is not None else []:
         market = item["market"]
         schedule = market.get("feeSchedule") or {}
         if market.get("feesEnabled") and schedule.get("exponent") != 1:
             continue  # Fee calculation would not be reliable for this market.
         fee_rate = Decimal(str(schedule.get("rate", "0.05"))) if market.get("feesEnabled") else Decimal(0)
         try:
-            quote = quote_no(session, item["no_token"], Decimal("5"), fee_rate)
+            quote = quote_buy(session, item["token"], Decimal("5"), fee_rate)
         except (requests.RequestException, ValueError):
             continue
         if not quote or quote["payout_usdc"] - quote["cost_usdc"] < Decimal("0.03"):
@@ -100,7 +100,7 @@ def inspect_city(city, now: datetime) -> list[dict]:
         if displayed is None:
             continue
         candidates.append({"kind": "confirmed", "city": city.name, "station": city.station, "day": day.isoformat(),
-                           "event": event, "market": item["market"],
+                           "event": event, "market": item["market"], "side": item["side"],
                            "max_temp": str(highest["temperature"]), "max_time": highest["time"],
                            "rounded": rounded, "quote": quote, "displayed": displayed})
     try:
@@ -151,6 +151,7 @@ def inspect_city(city, now: datetime) -> list[dict]:
                            "day": day.isoformat(), "event": event, "market": market,
                            "side": side,
                            "max_temp": str(highest["temperature"]) if highest else None,
+                           "max_time": highest["time"] if highest else None,
                            "forecast_temp": forecast_temp, "forecast_hour": forecast_hour,
                            "quote": quote, "displayed": displayed})
     return candidates
@@ -163,11 +164,12 @@ def alert_embed(candidate: dict) -> discord.Embed:
     side = candidate.get("side", "NON")
     embed = discord.Embed(
         title=(f"🔭 PRÉVISION · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"
-               if forecast else f"🌡️ RELEVÉ · {candidate['city']} · NON sur {candidate['market']['groupItemTitle']}"),
+               if forecast else f"🌡️ RELEVÉ · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"),
         url=f"https://polymarket.com/event/{candidate['event']['slug']}",
         description=("Le modèle prévoit ce résultat ou un maximum incompatible avec cette case. "
                      "Ce n'est pas confirmé : à examiner, pas une certitude."
-                     if forecast else "Case déjà dépassée par un relevé officiel. Cote à vérifier avant toute décision."),
+                     if forecast else "Seuil atteint selon le relevé officiel actuel." if side == "OUI"
+                     else "Case déjà dépassée par un relevé officiel. Cote à vérifier avant toute décision."),
         color=discord.Color.orange() if forecast else discord.Color.green())
     if forecast:
         observed = (f"{candidate['max_temp']} °C" if candidate["max_temp"] is not None
@@ -204,11 +206,29 @@ def alert_metadata(candidate: dict) -> tuple[str, dict]:
     tokens = json.loads(market["clobTokenIds"])
     alert_id = f"{candidate['kind'][0]}-{market['id']}"
     city = next(city for city in CITIES if city.name == candidate["city"])
-    return alert_id, {"kind": candidate["kind"], "city": city.name, "city_slug": city.slug,
-                      "day": candidate["day"], "market_id": str(market["id"]),
-                      "market_title": market["groupItemTitle"], "side": side,
-                      "token": str(tokens[0] if side == "OUI" else tokens[1]),
-                      "event_slug": candidate["event"]["slug"]}
+    record = {"kind": candidate["kind"], "city": city.name, "city_slug": city.slug,
+              "day": candidate["day"], "market_id": str(market["id"]),
+              "market_title": market["groupItemTitle"], "side": side,
+              "token": str(tokens[0] if side == "OUI" else tokens[1]), "event_slug": candidate["event"]["slug"]}
+    if "quote" in candidate:
+        record.update(quoted_price=str(candidate["quote"]["average_price"]),
+                      quoted_at=candidate["displayed"]["timestamp"].isoformat(),
+                      max_temp=candidate.get("max_temp"), max_time=candidate.get("max_time"))
+        if candidate["kind"] == "forecast":
+            record.update(forecast_temp=str(candidate["forecast_temp"]), forecast_hour=candidate["forecast_hour"])
+    return alert_id, record
+
+
+def record_results(alerts: list[dict], event: dict) -> bool:
+    markets = {str(market["id"]): market for market in event.get("markets", [])}
+    changed = False
+    for alert in alerts:
+        market = markets.get(alert["market_id"])
+        no_won = settled_no(market) if market else None
+        if no_won is not None and "won" not in alert:
+            alert["won"] = no_won if alert["side"] == "NON" else not no_won
+            changed = True
+    return changed
 
 
 def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
@@ -233,6 +253,7 @@ class WeatherBot(discord.Client):
         self.task = None
         self.dashboard_task = None
         self.position_task = None
+        self.results_task = None
         self.backfilled = False
 
     async def setup_hook(self):
@@ -264,6 +285,28 @@ class WeatherBot(discord.Client):
         if self.position_task is None or self.position_task.done():
             self.position_task = asyncio.create_task(self.position_loop())
 
+        if self.results_task is None or self.results_task.done():
+            self.results_task = asyncio.create_task(self.results_loop())
+
+    async def results_loop(self):
+        while not self.is_closed():
+            pending = {}
+            now = datetime.now(timezone.utc)
+            cities = {city.slug: city for city in CITIES}
+            for alert in self.state.get("alerts", {}).values():
+                city = cities[alert["city_slug"]]
+                if (alert.get("message_id") and "won" not in alert
+                        and alert["day"] < market_date(city, now).isoformat()):
+                    pending.setdefault((city, alert["day"]), []).append(alert)
+            for (city, day), alerts in pending.items():
+                try:
+                    event = await asyncio.to_thread(fetch_event, requests.Session(), city, date.fromisoformat(day))
+                    if record_results(alerts, event):
+                        save_state(self.state)
+                except Exception:
+                    LOG.exception("Résultats des alertes %s %s", city.name, day)
+            await asyncio.sleep(900)
+
     async def ensure_positions_channel(self):
         signal_channel = await self.channel("signals")
         guild = signal_channel.guild
@@ -284,6 +327,8 @@ class WeatherBot(discord.Client):
     async def backfill_recent_alerts(self):
         """Add buttons to recent alerts, including the first Madrid forecast alert."""
         channel = await self.channel("signals")
+        by_message = {record["message_id"]: key for key, record in self.state.get("alerts", {}).items()
+                      if record.get("message_id")}
         async for message in channel.history(limit=30):
             if message.author.id != self.user.id or not message.embeds:
                 continue
@@ -296,17 +341,26 @@ class WeatherBot(discord.Client):
                 continue
             side, market_title = parts[2].split(" sur ", 1)
             try:
-                day = market_date(city, message.created_at)
-                event = await asyncio.to_thread(fetch_event, requests.Session(), city, day)
-                market = next(m for m in event["markets"] if m.get("groupItemTitle") == market_title)
-                candidate = {"kind": "forecast" if "PRÉVISION" in parts[0] else "confirmed",
-                             "city": city.name, "day": day.isoformat(), "market": market,
-                             "side": side, "event": event}
-                alert_id, metadata = alert_metadata(candidate)
-                if alert_id in self.state.setdefault("alerts", {}):
+                alert_id = by_message.get(message.id)
+                if alert_id is not None:
+                    record = self.state["alerts"][alert_id]
+                else:
+                    day = market_date(city, message.created_at)
+                    event = await asyncio.to_thread(fetch_event, requests.Session(), city, day)
+                    market = next(m for m in event["markets"] if m.get("groupItemTitle") == market_title)
+                    candidate = {"kind": "forecast" if "PRÉVISION" in parts[0] else "confirmed",
+                                 "city": city.name, "day": day.isoformat(), "market": market,
+                                 "side": side, "event": event}
+                    alert_id, metadata = alert_metadata(candidate)
+                    record = self.state.setdefault("alerts", {}).setdefault(alert_id, metadata)
+                    if record.get("message_id") not in (None, message.id):
+                        continue
+                already_visible = any(getattr(button, "custom_id", None) == f"weather:stats:{alert_id}"
+                                      for row in message.components for button in row.children)
+                if record.get("message_id") and already_visible:
                     continue
-                metadata["message_id"] = message.id
-                self.state["alerts"][alert_id] = metadata
+                record["message_id"] = message.id
+                record["sent_at"] = message.created_at.isoformat()
                 save_state(self.state)
                 await message.edit(view=AlertView(self, alert_id))
             except Exception:
@@ -378,7 +432,7 @@ class WeatherBot(discord.Client):
             proceeds = Decimal(proceeds_text.strip().replace(",", "."))
             if not proceeds.is_finite() or not 0 <= proceeds <= 100000:
                 raise ValueError
-        except (ValueError, AttributeError):
+        except (ValueError, InvalidOperation, AttributeError):
             await interaction.response.send_message("Indique le montant réellement récupéré en USDC.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
@@ -513,6 +567,8 @@ class WeatherBot(discord.Client):
                             if sum(key.startswith(prefix) for key in sent) >= MAX_FORECAST_ALERTS_PER_CITY_DAY:
                                 continue
                             key = f"{prefix}{candidate['market']['id']}"
+                        elif candidate.get("side") == "OUI":
+                            key = f"seuil:{candidate['city']}:{candidate['day']}"
                         else:
                             key = f"{candidate['city']}:{candidate['day']}"
                         if key in sent:
@@ -523,11 +579,13 @@ class WeatherBot(discord.Client):
                         message = await (await self.channel("signals")).send(
                             embed=alert_embed(candidate), view=AlertView(self, alert_id),
                             allowed_mentions=discord.AllowedMentions.none())
+                        metadata["sent_at"] = message.created_at.isoformat()
                         metadata["message_id"] = message.id
                         self.state["sent"].append(key)
                         sent.add(key)
                         save_state(self.state)
-                    today = now.astimezone(PARIS).date().isoformat()
+                    # Keep keys until every station has moved past that date (London can lag Paris).
+                    today = min(market_date(city, now) for city in CITIES).isoformat()
                     self.state["sent"] = [key for key in self.state["sent"]
                                           if (key.split(":")[2] if key.startswith("forecast:") else key.split(":")[-1]) >= today]
                     self.state["last_scan"] = now.isoformat()

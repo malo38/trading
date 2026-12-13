@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
-from weather_strategy import (CITIES, eliminated_markets, in_window, parse_reports,
+from weather_strategy import (CITIES, observed_markets, in_window, parse_reports,
                               mark_no, quote_no, rounded_celsius, settled_no, upper_bound)
 
 
@@ -35,7 +35,7 @@ class WeatherStrategyTests(unittest.TestCase):
                                 'clobTokenIds': json.dumps(['123', '456'])}
         event = {'markets': [market('12°C or below'), market('13°C'),
                              market('14°C'), market('15°C or higher')]}
-        self.assertEqual([x['bound'] for x in eliminated_markets(event, 14)], [12, 13])
+        self.assertEqual([x['market']['groupItemTitle'] for x in observed_markets(event, 14)], ['12°C or below', '13°C'])
         self.assertIsNone(upper_bound('15°C or higher'))
 
     def test_requires_executable_ask(self):

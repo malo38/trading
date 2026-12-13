@@ -159,12 +159,18 @@ def upper_bound(title: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def eliminated_markets(event: dict, rounded_max: int) -> list[dict]:
+def observed_markets(event: dict, rounded_max: int) -> list[dict]:
     result = []
     for market in event.get("markets", []):
-        bound = upper_bound(market.get("groupItemTitle", ""))
-        if bound is None or bound >= rounded_max:
-            continue
+        title = market.get("groupItemTitle") or ""
+        bound = upper_bound(title)
+        if bound is not None and bound < rounded_max:
+            side, index = "NON", 1
+        else:
+            threshold = re.fullmatch(r"(-?\d+)°C or higher", title)
+            if not threshold or rounded_max < int(threshold.group(1)):
+                continue
+            side, index = "OUI", 0
         if market.get("closed") or not market.get("acceptingOrders") or market.get("resolutionStatus") not in (None, "active"):
             continue
         try:
@@ -172,9 +178,9 @@ def eliminated_markets(event: dict, rounded_max: int) -> list[dict]:
             tokens = json.loads(market["clobTokenIds"])
         except (KeyError, TypeError, json.JSONDecodeError):
             continue
-        if outcomes != ["Yes", "No"] or len(tokens) != 2 or not str(tokens[1]).isdigit():
+        if outcomes != ["Yes", "No"] or len(tokens) != 2 or not str(tokens[index]).isdigit():
             continue
-        result.append({"market": market, "no_token": str(tokens[1]), "bound": bound})
+        result.append({"market": market, "side": side, "token": str(tokens[index])})
     return result
 
 

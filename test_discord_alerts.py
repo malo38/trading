@@ -1,12 +1,14 @@
+import asyncio
 import os
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
-from discord_app import alert_embed, forecast_side, inspect_city
+from discord_app import alert_embed, alert_metadata, forecast_side, inspect_city, record_results
+from position_ui import AlertView
 from weather_strategy import CITIES
 
 
@@ -36,6 +38,60 @@ class AlertTests(unittest.TestCase):
         self.assertIn("pas une certitude", embed["description"])
         self.assertIn("33", embed["fields"][2]["value"])
 
+    def test_observed_top_bracket_requires_reached_threshold_and_prices_yes(self):
+        now = datetime(2026, 12, 13, 9, tzinfo=timezone.utc)
+        market = {"id": "42", "groupItemTitle": "15°C or higher", "acceptingOrders": True,
+                  "outcomes": '["Yes", "No"]', "clobTokenIds": '["123", "456"]'}
+        quote = {"average_price": Decimal("0.90"), "cost_usdc": Decimal("5"), "payout_usdc": Decimal("5.52")}
+        displayed = {"yes": Decimal("0.90"), "tick": Decimal("0.01"), "yes_ask": Decimal("0.90"),
+                     "no_ask": None, "timestamp": now}
+        with (patch("discord_app.fetch_event", return_value={"markets": [market], "slug": "event"}),
+              patch("discord_app.verified_source"), patch("discord_app.get_text") as metar,
+              patch("discord_app.cached_forecast", return_value=None),
+              patch("discord_app.quote_buy", return_value=quote) as buy,
+              patch("discord_app.live_quote", return_value=displayed)):
+            metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01440010"
+            self.assertEqual(inspect_city(CITIES[0], now), [])
+            buy.assert_not_called()
+            metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01450010"
+            found, = inspect_city(CITIES[0], now)
+            self.assertEqual(buy.call_args.args[1], "123")
+            self.assertIn("OUI sur 15°C or higher", alert_embed(found).title)
+            key, record = alert_metadata(found)
+            self.assertEqual((key, record["token"], record["quoted_price"], record["max_temp"]),
+                             ("c-42", "123", "0.90", "14.5"))
+            buy.return_value = None
+            self.assertEqual(inspect_city(CITIES[0], now), [])
+
+    def test_bilan_counts_published_alerts_and_only_my_closed_sales(self):
+        alert = {"city": "Madrid", "side": "OUI", "market_title": "15°C or higher", "kind": "confirmed",
+                 "market_id": "42", "message_id": 300, "quoted_price": "0.81"}
+        opposite = dict(alert, side="NON", kind="forecast", message_id=301)
+        pending = dict(alert, market_id="43", message_id=302)
+        unpublished = dict(alert, message_id=None)
+        alerts = {"c-42": alert, "f-42": opposite, "c-43": pending, "draft": unpublished}
+        event = {"markets": [{"id": 42, "closed": True, "resolutionStatus": "resolved", "outcomePrices": '["1","0"]'},
+                             {"id": 43, "closed": True, "outcomePrices": '["1","0"]'}]}
+        sale = {"status": "closed", "owner_id": 1, "actual_proceeds_usdc": "4.20", "amount_usdc": "5"}
+        state = {"alerts": alerts, "choices": {"1:c-42": "skipped"},
+                 "positions": {"mine": sale, "open": dict(sale, status="open"), "other": dict(sale, owner_id=2)}}
+        self.assertTrue(record_results([alert, opposite, pending], event))
+        self.assertFalse(record_results([alert, opposite, pending], event))
+        self.assertNotIn("won", pending)
+
+        async def click():
+            view = AlertView(Mock(state=state), "c-42")
+            button = next(item for item in view.children if item.label == "Bilan")
+            interaction = Mock(user=Mock(id=1), response=AsyncMock())
+            await button.callback(interaction)
+            response = interaction.response.send_message.await_args
+            self.assertTrue(response.kwargs["ephemeral"])
+            return response.args[0]
+        summary = asyncio.run(click())
+        for expected in ("81.00 ¢", "Relevés · Réussites : 1 · Échecs : 0 · En attente : 1",
+                         "Prévisions · Réussites : 0 · Échecs : 1", "-0.80 USDC"):
+            self.assertIn(expected, summary)
+
     def test_forecast_sides_respect_two_degree_margin(self):
         self.assertEqual(forecast_side("14°C", 14), "OUI")
         self.assertEqual(forecast_side("16°C", 14), "NON")
@@ -56,7 +112,7 @@ class AlertTests(unittest.TestCase):
               patch("discord_app.verified_source", return_value="https://aviationweather.gov/api/data/metar"),
               patch("discord_app.get_text", return_value=""),
               patch("discord_app.parse_reports", return_value=[report]),
-              patch("discord_app.quote_no", return_value=quote),
+              patch("discord_app.quote_buy", return_value=quote),
               patch("discord_app.live_quote", return_value=displayed),
               patch("discord_app.cached_forecast", side_effect=ValueError("offline"))):
             found = inspect_city(CITIES[0], now)
