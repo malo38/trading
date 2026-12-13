@@ -41,7 +41,7 @@ class WeatherOddsTests(unittest.TestCase):
 
     def test_unchanged_one_sided_book_still_has_visible_price(self):
         market = {'outcomes': '["Yes", "No"]', 'clobTokenIds': '["123", "456"]'}
-        book = {'asset_id': '123', 'tick_size': '0.001', 'last_trade_price': '0.001',
+        book = {'asset_id': '123', 'tick_size': '0.001', 'last_trade_price': '0.999',
                 'timestamp': '1000000000000', 'bids': [],
                 'asks': [{'price': '0.001', 'size': '50'}]}
         with patch('weather_odds.get_json', return_value=book):

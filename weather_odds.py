@@ -92,12 +92,14 @@ def live_quote(session: requests.Session, market: dict) -> dict | None:
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return None
     price = displayed_price(book, last)
-    if price is None:
-        price = last if last is not None and last.is_finite() and 0 <= last <= 1 else None
+    # With a one-sided extreme book, the last trade may be very old and even
+    # opposite to the current available offer. Prefer the visible quote.
     if price is None and ask is not None and ask < Decimal("0.01"):
         price = ask
     if price is None and bid is not None and bid > Decimal("0.99"):
         price = bid
+    if price is None:
+        price = last if last is not None and last.is_finite() and 0 <= last <= 1 else None
     if price is None:
         return None
     return {"yes": price, "yes_ask": ask, "no_ask": 1 - bid if bid is not None else None,
