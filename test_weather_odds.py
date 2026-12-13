@@ -20,9 +20,9 @@ class WeatherOddsTests(unittest.TestCase):
         self.assertEqual(percent(Decimal('0.004')), '< 1 %')
         self.assertEqual(percent(Decimal('0.934')), '93 %')
         self.assertEqual(percent(Decimal('0.996')), '> 99 %')
-        self.assertEqual(percent(Decimal('0.9855')), '98.6 %')
-        self.assertEqual(cents(Decimal('0.019'), Decimal('0.001')), '1.9 ¢')
-        self.assertEqual(cents(Decimal('0.99'), Decimal('0.001')), '99.0 ¢')
+        self.assertEqual(percent(Decimal('0.9855')), '98,6 %')
+        self.assertEqual(cents(Decimal('0.019'), Decimal('0.001')), '1,9 ¢')
+        self.assertEqual(cents(Decimal('0.99'), Decimal('0.001')), '99,0 ¢')
         self.assertEqual(cents(Decimal('0.999'), Decimal('0.001')), '—')
 
     def test_live_quote_uses_last_trade_when_spread_is_wide(self):
@@ -47,7 +47,7 @@ class WeatherOddsTests(unittest.TestCase):
         with patch('weather_odds.get_json', return_value=book):
             quote = live_quote(None, market)
         self.assertEqual(percent(quote['yes']), '< 1 %')
-        self.assertEqual(cents(quote['yes_ask'], quote['tick']), '0.1 ¢')
+        self.assertEqual(cents(quote['yes_ask'], quote['tick']), '0,1 ¢')
         self.assertEqual(cents(quote['no_ask'], quote['tick']), '—')
 
 

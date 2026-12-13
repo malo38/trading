@@ -30,7 +30,7 @@ class WeatherDashboardTests(unittest.TestCase):
         self.assertIn('⛔ **13 °C**', lines[0])
         self.assertIn('Cote indisponible', lines[0])
         self.assertIn('• **14 °C**', lines[1])
-        self.assertIn('**≥ 15 °C**', lines[2])
+        self.assertIn('**15 °C ou plus**', lines[2])
 
     def test_market_line_matches_polymarket_card_and_buy_buttons(self):
         market = {'groupItemTitle': '11°C', 'outcomes': '["Yes", "No"]',
@@ -38,9 +38,9 @@ class WeatherDashboardTests(unittest.TestCase):
         quote = {'yes': Decimal('0.9855'), 'yes_ask': Decimal('0.990'),
                  'no_ask': Decimal('0.019'), 'tick': Decimal('0.001')}
         line = market_lines({'markets': [market]}, 10, {'123': quote})[0]
-        self.assertIn('98.6 %', line)
-        self.assertIn('OUI 99.0 ¢', line)
-        self.assertIn('NON 1.9 ¢', line)
+        self.assertIn('98,6 %', line)
+        self.assertIn('OUI 99,0 ¢', line)
+        self.assertIn('NON 1,9 ¢', line)
 
     def test_embed_separates_official_max_from_forecast(self):
         now = datetime(2026, 12, 12, 5, tzinfo=timezone.utc)
@@ -52,7 +52,7 @@ class WeatherDashboardTests(unittest.TestCase):
         self.assertIn('14:00 sur place', embed['title'])
         self.assertIn('Tokyo Haneda (RJTT)', embed['footer']['text'])
         self.assertIn('Open-Meteo', embed['footer']['text'])
-        for expected in ('13.9 °C', 'arrondi à 14 °C', '14.4 °C', '15 h'):
+        for expected in ('13,9 °C', '14 °C après l’arrondi', '14,4 °C', '15 h'):
             self.assertIn(expected, embed['description'])
 
     def test_city_card_and_all_odds_button(self):
@@ -66,7 +66,7 @@ class WeatherDashboardTests(unittest.TestCase):
         data = {'city': CITIES[0], 'day': now.date(), 'now': now,
                 'reports': [{'time': now.isoformat(), 'temperature': Decimal('13.9')}],
                 'forecast': None, 'event': {'slug': 'test', 'markets': markets}, 'live_odds': quotes}
-        preview = make_embed(data).fields[0].value.splitlines()
+        preview = make_embed(data).fields[0].value.splitlines()[1:]
         self.assertEqual(len(preview), 3)
         self.assertIn('17 °C', preview[0])
         self.assertIn('15 °C', preview[-1])
@@ -84,7 +84,7 @@ class WeatherDashboardTests(unittest.TestCase):
         detail = asyncio.run(open_odds())
         self.assertEqual(len(detail.splitlines()), 5)
         self.assertIn('⛔ **13 °C**', detail)
-        self.assertIn('OUI 20 ¢ · NON 81 ¢', detail)
+        self.assertIn('acheter OUI 20 ¢ · acheter NON 81 ¢', detail)
 
 
 if __name__ == '__main__':

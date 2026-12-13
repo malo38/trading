@@ -6,19 +6,19 @@ from decimal import Decimal
 
 import discord
 
-from weather_odds import market_label, money, price_label
+from weather_odds import market_label, net_result, price_label, winning_condition
 
 
 class EntryModal(discord.ui.Modal):
     def __init__(self, app, alert_id: str):
-        super().__init__(title="J'ai pris cette position")
+        super().__init__(title="Enregistrer un achat déjà effectué")
         self.app = app
         self.alert_id = alert_id
         self.amount = discord.ui.TextInput(label="Total payé, frais compris (USDC)",
-                                           placeholder="Ex. 5", max_length=15)
+                                           placeholder="Le total débité, par exemple 5,00", max_length=15)
         self.price = discord.ui.TextInput(label="Prix moyen payé (centimes)",
-                                          placeholder="Ex. 33,5", max_length=15)
-        self.shares = discord.ui.TextInput(label="Parts reçues (facultatif)", placeholder="Ex. 14,87",
+                                          placeholder="Si tu as payé 0,335 USDC par part, écris 33,5", max_length=15)
+        self.shares = discord.ui.TextInput(label="Parts reçues (facultatif)", placeholder="Laisse vide pour une estimation",
                                             max_length=20, required=False)
         self.add_item(self.amount)
         self.add_item(self.price)
@@ -31,11 +31,11 @@ class EntryModal(discord.ui.Modal):
 
 class CloseModal(discord.ui.Modal):
     def __init__(self, app, position_id: str):
-        super().__init__(title="J'ai vendu / encaissé")
+        super().__init__(title="Enregistrer le résultat de tout le pari")
         self.app = app
         self.position_id = position_id
-        self.proceeds = discord.ui.TextInput(label="Montant réellement récupéré (USDC)",
-                                             placeholder="Ex. 6,20", max_length=15)
+        self.proceeds = discord.ui.TextInput(label="Total encaissé après frais (USDC)",
+                                             placeholder="Toute la vente ou le règlement. Si perdu, 0", max_length=15)
         self.add_item(self.proceeds)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -46,36 +46,40 @@ def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
     lines = []
     alert = state.get("alerts", {}).get(alert_id)
     if alert:
-        result = {True: "gagné", False: "perdu", None: "en attente"}
-        lines.append(f"**{alert['city']} · {alert['side']} sur {market_label(alert['market_title'])}** · "
-                     f"{result[alert.get('won')]}")
+        result = {True: "Ce pari a gagné.", False: "Ce pari a perdu.",
+                  None: "Le résultat officiel de ce pari est encore en attente."}
+        lines.append(f"**{alert['city']} · {alert['side']} sur {market_label(alert['market_title'])}**")
+        lines.append(result[alert.get("won")])
         if alert.get("quoted_price") is not None:
             price = price_label(Decimal(alert["quoted_price"]))
-            line = f"À l’envoi · {price} par part"
+            line = f"À l’envoi, le prix moyen était de {price} par part"
             if "price_limit" in alert:
-                line += f" · max {price_label(Decimal(alert['price_limit']))}"
-            lines.append(line)
-    for kind, label in (("confirmed", "Relevés"), ("forecast", "Prévisions")):
+                line += f" pour une limite de {price_label(Decimal(alert['price_limit']))}"
+            lines.append(line + ".")
+    lines.append("\n**Toutes les alertes envoyées par le bot**")
+    for kind, label in (("confirmed", "D’après les relevés"), ("forecast", "D’après les prévisions")):
         alerts = [a for a in state.get("alerts", {}).values() if a.get("message_id") and a["kind"] == kind]
         wins = sum(a.get("won") is True for a in alerts)
         losses = sum(a.get("won") is False for a in alerts)
-        lines.append(f"{label} · {wins} ✅ · {losses} ❌ · {len(alerts) - wins - losses} en attente")
+        lines.append(f"{label} · {wins} gagnée{'s' if wins > 1 else ''}, "
+                     f"{losses} perdue{'s' if losses > 1 else ''}, {len(alerts) - wins - losses} en attente.")
+    lines.append("\n**Ton argent**")
     sales = [p for p in state.get("positions", {}).values()
              if p["owner_id"] == user_id and p["status"] == "closed"]
     if sales:
         net = sum(Decimal(p["actual_proceeds_usdc"]) - Decimal(p["amount_usdc"]) for p in sales)
-        lines.append(f"Tes ventes · **{money(net, signed=True)}** au total")
+        lines.append(f"Sur tes ventes et règlements enregistrés, ton résultat total est **{net_result(net)}**.")
     else:
-        lines.append("Tes ventes · aucune déclarée.")
+        lines.append("Tu n’as encore enregistré aucune vente ni aucun règlement.")
     return "\n".join(lines)
 
 
 class AlertView(discord.ui.View):
     def __init__(self, app, alert_id: str):
         super().__init__(timeout=None)
-        take = discord.ui.Button(label="Oui, je l'ai prise", style=discord.ButtonStyle.success,
+        take = discord.ui.Button(label="J’ai déjà acheté", style=discord.ButtonStyle.success,
                                  custom_id=f"weather:take:{alert_id}")
-        skip = discord.ui.Button(label="Non, je passe", style=discord.ButtonStyle.secondary,
+        skip = discord.ui.Button(label="Je passe", style=discord.ButtonStyle.secondary,
                                  custom_id=f"weather:skip:{alert_id}")
         take.callback = self.take
         skip.callback = self.skip
@@ -84,11 +88,38 @@ class AlertView(discord.ui.View):
         stats = discord.ui.Button(label="Bilan", custom_id=f"weather:stats:{alert_id}")
         stats.callback = self.stats
         self.add_item(stats)
-        estimate = discord.ui.Button(label="Chances et prix max", custom_id=f"weather:estimate:{alert_id}")
+        estimate = discord.ui.Button(label="Actualiser les chances et le prix", row=1, custom_id=f"weather:estimate:{alert_id}")
         estimate.callback = self.estimate
         self.add_item(estimate)
+        help_button = discord.ui.Button(label="Comprendre ce pari", row=1, custom_id=f"weather:help:{alert_id}")
+        help_button.callback = self.explain
+        self.add_item(help_button)
         self.app = app
         self.alert_id = alert_id
+
+    async def explain(self, interaction):
+        alert = self.app.state.get("alerts", {}).get(self.alert_id)
+        if not alert:
+            await interaction.response.send_message("Cette alerte n’est plus disponible.", ephemeral=True)
+            return
+        title, side = alert["market_title"], alert["side"]
+        lines = [f"**{alert['city']} · {side} sur {market_label(title)}**", winning_condition(title, side)]
+        if alert.get("quoted_price") is not None:
+            price = Decimal(alert["quoted_price"])
+            unit_price = f"{price:.4f}".rstrip("0").rstrip(".").replace(".", ",")
+            lines.append(f"Le prix moyen à l’envoi était de {price_label(price)} par part, "
+                         f"soit environ {unit_price} USDC pour une part.")
+        lines.extend(["Le marché utilise la température la plus élevée de la journée à la station officielle, "
+                      "arrondie au degré. Elle peut encore monter après le dernier relevé.",
+                      "**Lire le prix** · 100 ¢ valent 1 USDC. Une part gagnante rapporte 1 USDC au règlement. "
+                      "Une part perdante vaut alors 0. Les 5 USDC servent à mesurer le prix disponible. Tu choisis ta mise.",
+                      "**Utiliser les boutons** · Vérifie les prix actuels sur Polymarket. "
+                      "« J’ai déjà acheté » enregistre un achat que tu as fait toi-même. "
+                      "« Bilan » montre les résultats des alertes et de tes ventes."])
+        original = alert.get("original_embed")
+        await interaction.response.send_message("\n\n".join(lines),
+                                                embed=discord.Embed.from_dict(original) if original else None,
+                                                ephemeral=True)
 
     async def take(self, interaction: discord.Interaction):
         if self.alert_id not in self.app.state.get("alerts", {}):
@@ -110,12 +141,31 @@ class AlertView(discord.ui.View):
 class PositionView(discord.ui.View):
     def __init__(self, app, position_id: str):
         super().__init__(timeout=None)
-        close = discord.ui.Button(label="J'ai vendu / encaissé", style=discord.ButtonStyle.primary,
+        close = discord.ui.Button(label="Enregistrer ma vente ou mon règlement", style=discord.ButtonStyle.primary,
                                    custom_id=f"weather:close:{position_id}")
         close.callback = self.close
         self.add_item(close)
+        help_button = discord.ui.Button(label="Comprendre ma fiche", custom_id=f"weather:position-help:{position_id}")
+        help_button.callback = self.explain
+        self.add_item(help_button)
         self.app = app
         self.position_id = position_id
+
+    async def explain(self, interaction):
+        position = self.app.state.get("positions", {}).get(self.position_id)
+        if not position:
+            await interaction.response.send_message("Cette fiche n’est plus disponible.", ephemeral=True)
+            return
+        source = ("Tu as indiqué le nombre de parts reçu." if position.get("shares_source") == "declared"
+                  else "Le bot a estimé ton nombre de parts à partir de la mise et du prix que tu as indiqués.")
+        await interaction.response.send_message(
+            f"**Ta mise** est le total que tu as payé, frais compris. {source}\n\n"
+            "**Revendre** signifie céder tes parts aux acheteurs disponibles. Le total récupéré comprend ta mise. "
+            "Pour connaître ton bénéfice ou ta perte, le bot en retire ce que tu as payé. "
+            "Le prix peut changer avant la vente.\n\n"
+            "**Garder le pari** signifie attendre le résultat officiel. Chaque part vaut alors 1 USDC si ton pari gagne, "
+            "ou 0 s’il perd. Enregistre le montant réellement reçu une fois toute la position vendue ou réglée.",
+            ephemeral=True)
 
     async def close(self, interaction: discord.Interaction):
         position = self.app.state.get("positions", {}).get(self.position_id)
