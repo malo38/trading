@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
@@ -15,7 +16,6 @@ import requests
 PARIS = ZoneInfo("Europe/Paris")
 SCAN_WINDOWS = ((12 * 60, 13 * 60 + 40), (19 * 60, 22 * 60))
 FEE_RATE = Decimal("0.05")  # fallback for older markets without a fee schedule
-MAX_ASK = Decimal("0.99")
 MIN_GAIN_EUR = Decimal("0.03")
 HTTP_TIMEOUT = 12
 HEADERS = {"User-Agent": "TradingWeatherPaperBot/1.0 (read-only research)"}
@@ -65,6 +65,13 @@ def get_text(session: requests.Session, url: str) -> str:
     response = session.get(url, headers=HEADERS, timeout=HTTP_TIMEOUT)
     response.raise_for_status()
     return response.text
+
+
+@lru_cache(maxsize=64)
+def metar_text(source: str, minute: int) -> str:
+    """Share the official station response across prices, alerts and positions."""
+    with requests.Session() as session:
+        return get_text(session, source)
 
 
 def fetch_event(session: requests.Session, city: City, day: date) -> dict:
@@ -201,7 +208,7 @@ def quote_buy(session: requests.Session, token: str, budget_usdc: Decimal,
             price, size = Decimal(str(item["price"])), Decimal(str(item["size"]))
         except (KeyError, ValueError):
             continue
-        if 0 < price <= MAX_ASK and size > 0:
+        if 0 < price < 1 and size > 0:
             asks.append((price, size))
     if not asks:
         return None

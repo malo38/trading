@@ -5,10 +5,20 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from weather_strategy import (CITIES, observed_markets, in_window, parse_reports,
-                              mark_no, quote_no, rounded_celsius, settled_no, upper_bound)
+                              mark_no, metar_text, quote_no, rounded_celsius, settled_no, upper_bound)
 
 
 class WeatherStrategyTests(unittest.TestCase):
+    def test_metar_reused_within_minute_and_station_only(self):
+        metar_text.cache_clear()
+        self.addCleanup(metar_text.cache_clear)
+        with patch("weather_strategy.get_text", side_effect=["A", "B", "C"]) as fetch:
+            self.assertEqual(metar_text("station-a", 1), "A")
+            self.assertEqual(metar_text("station-b", 1), "B")
+            self.assertEqual(metar_text("station-a", 1), "A")
+            self.assertEqual(metar_text("station-a", 2), "C")
+            self.assertEqual(fetch.call_count, 3)
+
     def test_windows_use_paris_time(self):
         now = datetime(2026, 12, 12, 11, 30, tzinfo=timezone.utc)
         self.assertTrue(in_window(CITIES[0], now))

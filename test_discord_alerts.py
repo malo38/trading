@@ -4,16 +4,16 @@ import os
 import unittest
 
 import discord
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
-from discord_app import (WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
+from discord_app import (DAY_ENDED, LIVE_FIELD, UNAVAILABLE, WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
                         signal_already_published)
 from position_ui import AlertView
-from weather_strategy import CITIES
+from weather_strategy import CITIES, market_date
 
 
 class AlertTests(unittest.TestCase):
@@ -32,14 +32,19 @@ class AlertTests(unittest.TestCase):
             return {"asset_id": token, "tick_size": "0.01", "asks": [{"price": price, "size": "50"}]}
         with (patch("discord_app.fetch_event", return_value=event),
               patch("discord_app.city_evidence", return_value=(high, {14: 18, 15: 22})),
-              patch("discord_app.buy_book", side_effect=book),
-              patch("discord_app.live_quote", return_value=book_quote)):
-            found = inspect_city(CITIES[0], now)
+              patch("discord_app.market_books", return_value={t: book(None, t) for t in ("123", "456")}),
+              patch("discord_app.market_quote", return_value=book_quote)):
+            found, statuses = inspect_city(CITIES[0], now)
+            self.assertIn("🟢 Dans la limite", statuses["123"])
+            self.assertIn("🔴 Trop cher", statuses["456"])
             # Cheap first level, affordable average, but the last part is above the 40-cent cap.
             split = {"asset_id": "123", "tick_size": "0.01", "asks": [
                 {"price": "0.32", "size": "14"}, {"price": "0.41", "size": "10"}]}
-            with patch("discord_app.buy_book", side_effect=lambda ses, t: split if t == "123" else book(ses, t)):
-                self.assertEqual(inspect_city(CITIES[0], now), [])
+            with patch("discord_app.market_books", return_value={"123": split, "456": book(None, "456")}):
+                candidates, prices = inspect_city(CITIES[0], now)
+                self.assertFalse(candidates)
+                self.assertIn("Trop cher", prices["123"])
+                self.assertIn("jusqu’à 41¢", prices["123"])
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["kind"], "forecast")
         self.assertEqual(alert_metadata(found[0])[1]["signal_peak"], 15)
@@ -68,8 +73,9 @@ class AlertTests(unittest.TestCase):
             channel = AsyncMock()
             channel.send.return_value = Mock(id=32, created_at=datetime.now(timezone.utc))
             bot.channel = AsyncMock(return_value=channel)
+            bot.refresh_alert_prices = AsyncMock()
             with (patch("discord_app.CITIES", [CITIES[-1]]),
-                  patch("discord_app.inspect_city", return_value=[yes, no]),
+                  patch("discord_app.inspect_city", return_value=([yes, no], {})),
                   patch("discord_app.alert_embed"), patch("discord_app.save_state"),
                   patch("discord_app.asyncio.sleep", new_callable=AsyncMock)):
                 await WeatherBot.scan_loop(bot)
@@ -101,22 +107,22 @@ class AlertTests(unittest.TestCase):
         displayed = {"yes": Decimal("0.90"), "tick": Decimal("0.01"), "yes_ask": Decimal("0.90"),
                      "no_ask": None, "timestamp": now}
         with (patch("discord_app.fetch_event", return_value={"markets": [market], "slug": "event"}),
-              patch("discord_app.verified_source"), patch("discord_app.get_text") as metar,
-              patch("discord_app.buy_book", return_value={"tick_size": "0.01"}),
+              patch("discord_app.verified_source"), patch("discord_app.metar_text") as metar,
+              patch("discord_app.market_books", return_value={t: {"tick_size": "0.01"} for t in ("123", "456")}),
               patch("discord_app.quote_buy", return_value=quote) as buy,
-              patch("discord_app.live_quote", return_value=displayed)):
+              patch("discord_app.market_quote", return_value=displayed)):
             metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01440010"
-            self.assertEqual(inspect_city(CITIES[0], now), [])
+            self.assertEqual(inspect_city(CITIES[0], now)[0], [])
             buy.assert_not_called()
             metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01450010"
-            found, = inspect_city(CITIES[0], now)
+            (found,), _ = inspect_city(CITIES[0], now)
             self.assertEqual(buy.call_args.args[1], "123")
             self.assertIn("OUI sur 15°C or higher", alert_embed(found).title)
             key, record = alert_metadata(found)
             self.assertEqual((key, record["token"], record["quoted_price"], record["max_temp"]),
                              ("c-42", "123", "0.90", "14.5"))
             buy.return_value = None
-            self.assertEqual(inspect_city(CITIES[0], now), [])
+            self.assertEqual(inspect_city(CITIES[0], now)[0], [])
 
     def test_bilan_counts_published_alerts_and_only_my_closed_sales(self):
         alert = {"city": "Madrid", "side": "OUI", "market_title": "15°C or higher", "kind": "confirmed",
@@ -192,6 +198,50 @@ class AlertTests(unittest.TestCase):
                 channel.send.assert_not_awaited()
         asyncio.run(run())
 
+    def test_live_edits_reuse_message_recover_from_outage_and_expire(self):
+        async def run():
+            now = datetime.now(timezone.utc)
+            today = market_date(CITIES[-1], now)
+            alert = {"day": today.isoformat(), "city_slug": "madrid", "message_id": 25,
+                     "token": "13", "quoted_price": "0.12"}
+            original = discord.Embed(title="PRÉVISION · Madrid")
+            original.add_field(name="Cotes Polymarket", value="12 ¢")
+            edit = AsyncMock()
+            channel = Mock(fetch_message=AsyncMock(return_value=Mock(embeds=[original])),
+                           get_partial_message=Mock(return_value=Mock(edit=edit)), send=AsyncMock())
+            bot = Mock(state={"alerts": {"f-13": alert}}, live_cards={}, channel=AsyncMock(return_value=channel))
+
+            async def refresh(seconds, prices):
+                await WeatherBot.refresh_alert_prices(bot, prices, now + timedelta(seconds=seconds))
+
+            with patch("discord_app.save_state"):
+                await refresh(0, {"13": "🟢 Dans la limite"})
+                await refresh(30, {"13": "🟢 Dans la limite"})
+                edit.assert_awaited_once()
+                await refresh(120, {"13": "🟢 Dans la limite"})
+                await refresh(150, {"13": "🔴 Trop cher"})
+                await refresh(180, {})
+                card = edit.await_args.kwargs["embed"]
+                self.assertIn(UNAVAILABLE, card.fields[0].value)
+                self.assertNotIn("view", edit.await_args.kwargs)
+                self.assertEqual(card.fields[1].name, "Cotes Polymarket à l’envoi")
+                self.assertEqual(card.fields[1].value, "12 ¢")
+                channel.fetch_message.assert_awaited_once_with(25)
+                bot.live_cards.clear()
+                channel.fetch_message.return_value = Mock(embeds=[card])
+                await refresh(210, {"13": "🟢 Dans la limite"})
+                self.assertEqual([f.name for f in edit.await_args.kwargs["embed"].fields],
+                                 [LIVE_FIELD, "Cotes Polymarket à l’envoi"])
+                alert["day"] = (today - timedelta(days=1)).isoformat()
+                await refresh(240, {})
+                self.assertEqual(edit.await_args.kwargs["embed"].fields[0].value, DAY_ENDED)
+                count = edit.await_count
+                await refresh(270, {})
+                self.assertEqual(edit.await_count, count)
+                self.assertEqual(alert["quoted_price"], "0.12")
+                channel.send.assert_not_awaited()
+        asyncio.run(run())
+
     def test_forecast_outage_does_not_hide_confirmed_case(self):
         now = datetime(2026, 12, 13, 9, tzinfo=timezone.utc)
         market = {"id": "case-12", "feesEnabled": False, "groupItemTitle": "12°C", "closed": False,
@@ -205,13 +255,13 @@ class AlertTests(unittest.TestCase):
                  "shares": Decimal("5.05"), "fee_usdc": Decimal("0")}
         with (patch("discord_app.fetch_event", return_value={"slug": "test", "markets": [market]}),
               patch("discord_app.verified_source", return_value="https://aviationweather.gov/api/data/metar"),
-              patch("discord_app.get_text", return_value=""),
+              patch("discord_app.metar_text", return_value=""),
               patch("discord_app.parse_reports", return_value=[report]),
               patch("discord_app.quote_buy", return_value=quote),
-              patch("discord_app.live_quote", return_value=displayed),
-              patch("discord_app.buy_book", return_value={"tick_size": "0.01"}),
+              patch("discord_app.market_quote", return_value=displayed),
+              patch("discord_app.market_books", return_value={t: {"tick_size": "0.01"} for t in ("123", "456")}),
               patch("discord_app.ensemble", side_effect=ValueError("offline"))):
-            found = inspect_city(CITIES[0], now)
+            found, statuses = inspect_city(CITIES[0], now)
         self.assertEqual([item["kind"] for item in found], ["confirmed"])
 
 

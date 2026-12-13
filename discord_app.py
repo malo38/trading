@@ -7,6 +7,8 @@ import logging
 import os
 import re
 import tempfile
+from copy import deepcopy
+from time import monotonic
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
@@ -22,10 +24,10 @@ from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
                                STATIONS, collect_city, make_embed, market_rows, market_volume,
                                table_percent, table_price)
 from odds_table import render_odds_table
-from weather_strategy import (CITIES, PARIS, fetch_event, get_text,
+from weather_strategy import (CITIES, PARIS, fetch_event, metar_text,
                               market_date, parse_reports, quote_buy, settled_no,
                               rounded_celsius, verified_source, buy_book)
-from weather_odds import live_quote, yes_token
+from weather_odds import market_books, market_quote, yes_token
 from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
                                  market_fee, observation_window_ok, remaining_maxima)
 from position_tracking import entered_position, position_embed, position_snapshot
@@ -33,12 +35,12 @@ from position_ui import AlertView, PositionView
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
-SCAN_SECONDS = 120
+SCAN_SECONDS = 30
 MAX_FORECAST_ALERTS_PER_CITY_DAY = 2
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "weather_alerts.json"
 CHANNELS = {"signals": int(os.environ["DISCORD_SIGNALS_CHANNEL_ID"])}
-POSITION_REFRESH_SECONDS = 120
+POSITION_REFRESH_SECONDS = 30
 
 
 def load_state() -> dict:
@@ -60,7 +62,7 @@ def save_state(data: dict) -> None:
 
 def city_evidence(session, city, day, now, event):
     source = verified_source(event, city)
-    reports = parse_reports(get_text(session, source), city, day, now)
+    reports = parse_reports(metar_text(source, int(now.timestamp()) // 60), city, day, now)
     reports = [r for r in reports if datetime.fromisoformat(r["time"]) <= now]
     if not reports:
         return None, None
@@ -98,41 +100,60 @@ def estimate_text(value, side):
             f"Frais d’achat et marge de {value['margin'] * 100:.0f} ¢ pris en compte, pour une détention jusqu’au règlement.")
 
 
-def inspect_city(city, now: datetime) -> list[dict]:
+LIVE_FIELD = "Prix actuel pour 5 USDC de parts"
+UNAVAILABLE = "⚪ Vérification indisponible."
+DAY_ENDED = "🏁 Journée terminée. Le résultat sera affiché dans Bilan."
+
+
+def purchase_status(value, quote, tick):
+    limit = table_price(value["price_limit"], tick)
+    if value["price_limit"] <= 0:
+        return "🔴 Aucun prix d’achat dans la limite actuelle."
+    if not quote:
+        return f"⚪ Achat complet indisponible · limite **{limit}**."
+    highest = quote["levels"][-1][0]
+    average = f"{quote['average_price'] * 100:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+    label = "🟢 Dans la limite" if highest <= value["price_limit"] else "🔴 Trop cher"
+    price = f"**{average} ¢** en moyenne"
+    if len(quote["levels"]) > 1:
+        price += f" (jusqu’à {table_price(highest, tick)})"
+    return f"{label} · {price} · limite **{limit}**."
+
+
+def inspect_city(city, now: datetime):
     day = market_date(city, now)
-    candidates = []
+    candidates, statuses = [], {}
     with requests.Session() as session:
         event = fetch_event(session, city, day)
         highest, maxima = city_evidence(session, city, day, now, event)
-        if highest is None:
-            return []
-        rounded = rounded_celsius(highest["temperature"])
-        # Stable tie-break when two final temperatures have the same number of members.
+        rounded = rounded_celsius(highest["temperature"]) if highest else None
         forecast_peak = min(maxima, key=lambda degree: (-maxima[degree], degree)) if maxima else None
-        for market in event.get("markets", []):
-            if (market.get("closed") or not market.get("acceptingOrders")
-                    or market.get("resolutionStatus") not in (None, "active") or not yes_token(market)):
+        markets = event.get("markets", [])
+        books = market_books(session, markets)
+        for market in markets:
+            if not yes_token(market):
                 continue
             title = market.get("groupItemTitle", "")
             fee_rate = market_fee(market)
-            if fee_rate is None:
-                continue
             tokens = json.loads(market["clobTokenIds"])
-            displayed = None
-            for index, side in enumerate(("OUI", "NON")):
+            displayed = market_quote(books, market)
+            for raw_token, side in zip(tokens, ("OUI", "NON")):
+                token = str(raw_token)
+                if (market.get("closed") or not market.get("acceptingOrders")
+                        or market.get("resolutionStatus") not in (None, "active")):
+                    statuses[token] = "⚪ Achats fermés sur cette case."
+                    continue
                 estimate = chance(title, side, rounded, maxima)
-                if not estimate or estimate[0] == 0:
+                book = books.get(token)
+                if estimate is None or fee_rate is None or book is None:
                     continue
                 try:
-                    token = str(tokens[index])
-                    book = buy_book(session, token)
-                    value = valuation(estimate, fee_rate, Decimal(str(book["tick_size"])))
-                    quote = quote_buy(session, token, Decimal("5"), fee_rate, book=book)
-                    if not quote or quote["levels"][-1][0] > value["price_limit"]:
-                        continue
-                    if displayed is None:
-                        displayed = live_quote(session, market)
-                    if not displayed:
+                    tick = Decimal(str(book["tick_size"]))
+                    value = valuation(estimate, fee_rate, tick)
+                    quote = quote_buy(session, token, Decimal("5"), fee_rate, book=book) if value["price_limit"] > 0 else None
+                    statuses[token] = purchase_status(value, quote, tick)
+                    if (not quote or quote["levels"][-1][0] > value["price_limit"]
+                            or not displayed or displayed["yes"] is None):
                         continue
                     net_edge = estimate[0] - quote["average_price"] - quote["fee_usdc"] / quote["shares"]
                     candidates.append({"kind": "forecast" if value["members"] else "confirmed",
@@ -142,9 +163,9 @@ def inspect_city(city, now: datetime) -> list[dict]:
                                        "rounded": rounded, "quote": quote, "displayed": displayed,
                                        "value": value, "net_edge": net_edge,
                                        "signal_peak": forecast_peak if value["members"] else rounded})
-                except (requests.RequestException, ValueError, InvalidOperation, KeyError):
+                except (ValueError, InvalidOperation, KeyError, TypeError):
                     continue
-    return candidates
+    return candidates, statuses
 
 
 def current_estimate(alert):
@@ -156,7 +177,8 @@ def current_estimate(alert):
     with requests.Session() as session:
         event = fetch_event(session, city, day)
         market = next((m for m in event["markets"] if str(m["id"]) == alert["market_id"]), None)
-        if not market or market.get("closed") or not market.get("acceptingOrders"):
+        if (not market or market.get("closed") or not market.get("acceptingOrders")
+                or market.get("resolutionStatus") not in (None, "active")):
             return "Ce marché n’accepte plus d’achats."
         highest, maxima = city_evidence(session, city, day, now, event)
         rate = market_fee(market)
@@ -167,11 +189,7 @@ def current_estimate(alert):
         book = buy_book(session, alert["token"])
         value = valuation(estimate, rate, Decimal(str(book.get("tick_size"))))
         quote = quote_buy(session, alert["token"], Decimal("5"), rate, book=book)
-        indication = "Achat complet de 5 USDC indisponible dans le carnet vérifié."
-        if quote:
-            comparison = ("dans la limite" if quote["levels"][-1][0] <= value["price_limit"]
-                          else "au-dessus de la limite pour tout ou partie des parts")
-            indication = f"Pour 5 USDC de parts maintenant : **{quote['average_price'] * 100:.2f} ¢** en moyenne, {comparison}."
+        indication = "Pour 5 USDC de parts · " + purchase_status(value, quote, Decimal(str(book["tick_size"])))
         return (f"**{city.name} · {alert['side']} sur {alert['market_title']}**\n"
                 + estimate_text(value, alert["side"]) + "\n" + indication)
 
@@ -206,7 +224,7 @@ def alert_embed(candidate: dict) -> discord.Embed:
         odds = (f"**{candidate['market']['groupItemTitle']}** · **{table_percent(displayed['yes'])}** "
                 f"· Vol. {market_volume(candidate['market'])}\n"
                 f"🟢 Acheter OUI **{table_price(displayed['yes_ask'], displayed['tick'])}**   "
-                f"🔴 Acheter NON **{table_price(displayed['no_ask'], displayed['tick'])}**")
+                f"🔴 Acheter NON **{table_price(displayed['no_ask'], displayed.get('no_tick', displayed['tick']))}**")
     embed.add_field(name="Cotes Polymarket", value=odds, inline=False)
     price_text = "Prix d’achat à l’envoi non archivé."
     if quote:
@@ -280,18 +298,20 @@ def record_results(alerts: list[dict], event: dict) -> bool:
     return changed
 
 
-def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
-    candidates, errors = [], []
+def scan_sync(now: datetime):
+    candidates, statuses, errors = [], {}, []
     with ThreadPoolExecutor(max_workers=len(CITIES)) as pool:
         jobs = {pool.submit(inspect_city, city, now): city for city in CITIES}
         for job in as_completed(jobs):
             try:
-                candidates.extend(job.result())
+                signals, prices = job.result()
+                candidates.extend(signals)
+                statuses.update(prices)
             except Exception as exc:
                 LOG.exception("Scan %s", jobs[job].name)
                 errors.append(f"{jobs[job].name} : {exc}")
     candidates.sort(key=lambda c: (c["kind"] == "forecast", -c["net_edge"], c["side"] != "OUI"))
-    return candidates, errors
+    return candidates, statuses, errors
 
 
 def signal_already_published(candidate, published):
@@ -347,6 +367,7 @@ class WeatherBot(discord.Client):
         self.position_task = None
         self.results_task = None
         self.backfilled = False
+        self.live_cards = {}
 
     async def setup_hook(self):
         for alert_id, alert in self.state.get("alerts", {}).items():
@@ -592,6 +613,7 @@ class WeatherBot(discord.Client):
 
     async def position_loop(self):
         while not self.is_closed():
+            started = monotonic()
             for position_id, position in list(self.state.get("positions", {}).items()):
                 if position["status"] != "open":
                     continue
@@ -641,7 +663,7 @@ class WeatherBot(discord.Client):
                         save_state(self.state)
                 except Exception:
                     LOG.exception("Suivi position %s", position_id)
-            await asyncio.sleep(POSITION_REFRESH_SECONDS)
+            await asyncio.sleep(max(1, started + POSITION_REFRESH_SECONDS - monotonic()))
 
     async def ensure_city_channels(self):
         signal_channel = await self.channel("signals")
@@ -651,50 +673,100 @@ class WeatherBot(discord.Client):
             category = await guild.create_category(CATEGORY_NAME, reason="Tableaux météo par ville")
         channels = self.state.setdefault("city_channels", {})
         self.state.setdefault("city_message_ids", {})
+        previous_channels = channels.copy()
         for city in CITIES:
             name = f"meteo-{CHANNEL_SLUGS[city.slug]}"
             channel = discord.utils.get(category.text_channels, name=name)
             if channel is None:
                 channel = await category.create_text_channel(name, reason="Tableau météo quotidien")
             channels[city.slug] = channel.id
-        save_state(self.state)
+        if channels != previous_channels:
+            save_state(self.state)
+
+    async def update_city_dashboard(self, city, now):
+        try:
+            snapshot = await asyncio.to_thread(collect_city, city, now)
+            channel_id = self.state["city_channels"][city.slug]
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            old_id = self.state["city_message_ids"].get(city.slug)
+            message = await publish_dashboard(channel, old_id, snapshot)
+            if message.id != old_id:
+                self.state["city_message_ids"][city.slug] = message.id
+                save_state(self.state)
+        except Exception:
+            LOG.exception("Tableau météo %s", city.name)
 
     async def dashboard_loop(self):
         while not self.is_closed():
+            started = monotonic()
             try:
                 await self.ensure_city_channels()
                 now = datetime.now(timezone.utc)
-                snapshots = await asyncio.gather(*(asyncio.to_thread(collect_city, city, now)
-                                                   for city in CITIES), return_exceptions=True)
-                for city, snapshot in zip(CITIES, snapshots):
-                    try:
-                        if isinstance(snapshot, Exception):
-                            raise snapshot
-                        channel_id = self.state["city_channels"][city.slug]
-                        channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
-                        old_id = self.state["city_message_ids"].get(city.slug)
-                        message = await publish_dashboard(channel, old_id, snapshot)
-                        if message.id == old_id:
-                            continue
-                        self.state["city_message_ids"][city.slug] = message.id
-                        save_state(self.state)
-                    except Exception:
-                        LOG.exception("Tableau météo %s", city.name)
+                await asyncio.gather(*(self.update_city_dashboard(city, now) for city in CITIES))
             except Exception:
                 LOG.exception("Initialisation des salons météo")
-            await asyncio.sleep(REFRESH_SECONDS)
+            await asyncio.sleep(max(1, started + REFRESH_SECONDS - monotonic()))
 
     async def channel(self, name):
         return self.get_channel(CHANNELS[name]) or await self.fetch_channel(CHANNELS[name])
 
+    async def refresh_alert_prices(self, statuses, checked):
+        days = {city.slug: market_date(city, datetime.now(timezone.utc)).isoformat() for city in CITIES}
+        for alert in list(self.state.get("alerts", {}).values()):
+            message_id = alert.get("message_id")
+            if not message_id or alert.get("live_finished"):
+                continue
+            ended = alert["day"] != days.get(alert["city_slug"])
+            if ended and not alert.get("live_tracking"):
+                continue
+            status = DAY_ENDED if ended else statuses.get(alert.get("token"), UNAVAILABLE)
+            previous = self.live_cards.get(message_id)
+            if previous and previous[1] == status and (checked - previous[2]).total_seconds() < 120:
+                continue
+            try:
+                channel = await self.channel("signals")
+                if previous:
+                    embed = previous[0]
+                else:
+                    message = await channel.fetch_message(message_id)
+                    if not message.embeds:
+                        continue
+                    embed = deepcopy(message.embeds[0])
+                    if embed.fields and embed.fields[0].name == LIVE_FIELD:
+                        embed.remove_field(0)
+                    for i, field in enumerate(embed.fields):
+                        if field.name in ("Cotes Polymarket", "Estimation du OUI", "Estimation du NON",
+                                          "Prix d'achat du OUI", "Prix d'achat du NON"):
+                            embed.set_field_at(i, name=field.name + " à l’envoi", value=field.value, inline=field.inline)
+                card = deepcopy(embed)
+                value = status if ended else f"{status} Vérifié <t:{int(checked.timestamp())}:R>."
+                card.insert_field_at(0, name=LIVE_FIELD, value=value, inline=False)
+                await channel.get_partial_message(message_id).edit(embed=card, allowed_mentions=discord.AllowedMentions.none())
+                if ended:
+                    alert["live_finished"] = True
+                    save_state(self.state)
+                    self.live_cards.pop(message_id, None)
+                else:
+                    if not alert.get("live_tracking"):
+                        alert["live_tracking"] = True
+                        save_state(self.state)
+                    self.live_cards[message_id] = (embed, status, checked)
+            except discord.NotFound:
+                alert["live_finished"] = True
+                save_state(self.state)
+                self.live_cards.pop(message_id, None)
+            except discord.HTTPException:
+                LOG.exception("Actualisation de l’alerte %s", message_id)
+
     async def scan_loop(self):
         while not self.is_closed():
+            started = monotonic()
             now = datetime.now(timezone.utc)
             try:
-                candidates, errors = await asyncio.to_thread(scan_sync, now)
+                candidates, statuses, errors = await asyncio.to_thread(scan_sync, now)
             except Exception as exc:
                 LOG.exception("Cycle de scan")
-                candidates, errors = [], [str(exc)]
+                candidates, statuses, errors = [], {}, [str(exc)]
             async with self.lock:
                 try:
                     sent = set(self.state["sent"])
@@ -732,7 +804,11 @@ class WeatherBot(discord.Client):
                     LOG.exception("Cycle bot")
                     self.state["last_error"] = str(exc)
                     save_state(self.state)
-            await asyncio.sleep(SCAN_SECONDS)
+            try:
+                await self.refresh_alert_prices(statuses, now)
+            except Exception:
+                LOG.exception("Actualisation des alertes")
+            await asyncio.sleep(max(1, started + SCAN_SECONDS - monotonic()))
 
 
 if __name__ == "__main__":
