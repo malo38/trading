@@ -221,16 +221,24 @@ quote_no = quote_buy
 
 def mark_no(session: requests.Session, token: str, shares: Decimal) -> dict | None:
     """Estimate what an immediate sale could receive from current bids."""
+    return quote_sell(session, token, shares, FEE_RATE)
+
+
+def quote_sell(session: requests.Session, token: str, shares: Decimal,
+               fee_rate: Decimal = FEE_RATE) -> dict | None:
+    """Estimate executable proceeds by walking bids for the entire holding."""
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
     bids = sorted(((Decimal(str(x["price"])), Decimal(str(x["size"])))
                    for x in book.get("bids", []) if Decimal(str(x["size"])) > 0), reverse=True)
+    if not bids or shares <= 0:
+        return None
     left = shares
     proceeds = Decimal(0)
     for price, size in bids:
         take = min(left, size)
-        proceeds += take * price - take * FEE_RATE * price * (1 - price)
+        proceeds += take * price - take * fee_rate * price * (1 - price)
         left -= take
         if left <= Decimal("0.000001"):
             break

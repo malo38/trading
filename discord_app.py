@@ -1,4 +1,4 @@
-"""Discord weather alerts. Read-only: no orders, positions, or simulations."""
+"""Discord weather alerts and user-declared position tracking. No orders."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -22,6 +23,8 @@ from weather_strategy import (CITIES, PARIS, eliminated_markets, fetch_event, ge
                               market_date, parse_reports, quote_buy, quote_no,
                               rounded_celsius, verified_source)
 from weather_odds import cents, live_quote, percent, yes_token
+from position_tracking import entered_position, position_embed, position_snapshot
+from position_ui import AlertView, PositionView
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("weather-alerts")
@@ -32,6 +35,7 @@ MAX_FORECAST_ALERTS_PER_CITY_DAY = 2
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "weather_alerts.json"
 CHANNELS = {"signals": int(os.environ["DISCORD_SIGNALS_CHANNEL_ID"])}
+POSITION_REFRESH_SECONDS = 120
 
 
 def load_state() -> dict:
@@ -186,9 +190,25 @@ def alert_embed(candidate: dict) -> discord.Embed:
         f"**{quote['average_price'] * 100:.1f} ¢** par part pour un achat de 5 USDC dans le carnet.\n"
         f"Pour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
         f"si le {side} gagne et si le carnet reste identique."), inline=False)
+    embed.add_field(name="Ton choix", value=(
+        "**Oui, je l'ai prise** après ton achat réel : saisis le montant et le prix payés. "
+        "**Non, je passe** pour ignorer l'alerte."), inline=False)
     seen = displayed["timestamp"].astimezone(PARIS)
     embed.set_footer(text=f"Carnet relevé à {seen:%H:%M:%S} (Paris) · Prix susceptibles de changer · Aucun achat automatique")
     return embed
+
+
+def alert_metadata(candidate: dict) -> tuple[str, dict]:
+    market = candidate["market"]
+    side = candidate.get("side", "NON")
+    tokens = json.loads(market["clobTokenIds"])
+    alert_id = f"{candidate['kind'][0]}-{market['id']}"
+    city = next(city for city in CITIES if city.name == candidate["city"])
+    return alert_id, {"kind": candidate["kind"], "city": city.name, "city_slug": city.slug,
+                      "day": candidate["day"], "market_id": str(market["id"]),
+                      "market_title": market["groupItemTitle"], "side": side,
+                      "token": str(tokens[0] if side == "OUI" else tokens[1]),
+                      "event_slug": candidate["event"]["slug"]}
 
 
 def scan_sync(now: datetime) -> tuple[list[dict], list[str]]:
@@ -212,15 +232,209 @@ class WeatherBot(discord.Client):
         self.lock = asyncio.Lock()
         self.task = None
         self.dashboard_task = None
+        self.position_task = None
+        self.backfilled = False
+
+    async def setup_hook(self):
+        for alert_id, alert in self.state.get("alerts", {}).items():
+            if alert.get("message_id"):
+                self.add_view(AlertView(self, alert_id), message_id=alert["message_id"])
+        for position_id, position in self.state.get("positions", {}).items():
+            if position["status"] == "open" and position.get("message_id"):
+                self.add_view(PositionView(self, position_id), message_id=position["message_id"])
 
     async def on_ready(self):
         LOG.info("Discord connecté : %s", self.user)
         for channel in CHANNELS.values():
             await self.fetch_channel(channel)
+        await self.ensure_positions_channel()
+        if not self.backfilled:
+            self.backfilled = True
+            try:
+                await self.backfill_recent_alerts()
+            except Exception:
+                LOG.exception("Reprise des boutons d'alerte")
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self.scan_loop())
         if self.dashboard_task is None or self.dashboard_task.done():
             self.dashboard_task = asyncio.create_task(self.dashboard_loop())
+        if self.position_task is None or self.position_task.done():
+            self.position_task = asyncio.create_task(self.position_loop())
+
+    async def ensure_positions_channel(self):
+        signal_channel = await self.channel("signals")
+        guild = signal_channel.guild
+        channel_id = self.state.get("positions_channel_id")
+        channel = guild.get_channel(channel_id) if channel_id else None
+        if channel is None:
+            category = signal_channel.category
+            channel = discord.utils.get(category.text_channels if category else guild.text_channels,
+                                        name="positions-meteo")
+        if channel is None:
+            channel = await guild.create_text_channel("positions-meteo", category=signal_channel.category,
+                                                      reason="Suivi des positions météo déclarées")
+        if self.state.get("positions_channel_id") != channel.id:
+            self.state["positions_channel_id"] = channel.id
+            save_state(self.state)
+        return channel
+
+    async def backfill_recent_alerts(self):
+        """Add buttons to recent alerts, including the first Madrid forecast alert."""
+        channel = await self.channel("signals")
+        async for message in channel.history(limit=30):
+            if message.author.id != self.user.id or not message.embeds:
+                continue
+            title = message.embeds[0].title or ""
+            parts = title.split(" · ", 2)
+            if len(parts) != 3 or parts[0] not in ("🔭 PRÉVISION", "🌡️ RELEVÉ"):
+                continue
+            city = next((city for city in CITIES if city.name == parts[1]), None)
+            if city is None or " sur " not in parts[2]:
+                continue
+            side, market_title = parts[2].split(" sur ", 1)
+            try:
+                day = market_date(city, message.created_at)
+                event = await asyncio.to_thread(fetch_event, requests.Session(), city, day)
+                market = next(m for m in event["markets"] if m.get("groupItemTitle") == market_title)
+                candidate = {"kind": "forecast" if "PRÉVISION" in parts[0] else "confirmed",
+                             "city": city.name, "day": day.isoformat(), "market": market,
+                             "side": side, "event": event}
+                alert_id, metadata = alert_metadata(candidate)
+                if alert_id in self.state.setdefault("alerts", {}):
+                    continue
+                metadata["message_id"] = message.id
+                self.state["alerts"][alert_id] = metadata
+                save_state(self.state)
+                await message.edit(view=AlertView(self, alert_id))
+            except Exception:
+                LOG.exception("Boutons sur une ancienne alerte")
+
+    async def register_skipped(self, interaction: discord.Interaction, alert_id: str):
+        if alert_id not in self.state.get("alerts", {}):
+            await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
+            return
+        async with self.lock:
+            self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "skipped"
+            save_state(self.state)
+        await interaction.response.send_message("Noté : tu n'as pas pris cette position.", ephemeral=True)
+
+    async def register_taken(self, interaction: discord.Interaction, alert_id: str,
+                             amount_text: str, price_text: str):
+        try:
+            entry = entered_position(amount_text, price_text)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        alert = self.state.get("alerts", {}).get(alert_id)
+        if not alert:
+            await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.lock:
+            existing = next((position for position in self.state.get("positions", {}).values()
+                             if position["alert_id"] == alert_id and position["owner_id"] == interaction.user.id
+                             and position["status"] == "open"), None)
+            if existing:
+                await interaction.followup.send("Cette position est déjà suivie dans #positions-meteo.", ephemeral=True)
+                return
+            position_id = uuid4().hex[:12]
+            position = {**alert, **entry, "id": position_id, "alert_id": alert_id,
+                        "owner_id": interaction.user.id, "status": "open",
+                        "opened_at": datetime.now(timezone.utc).isoformat(),
+                        "pending_message_until": (datetime.now(timezone.utc) + timedelta(seconds=45)).isoformat(),
+                        "sell_notice_sent": False, "resolution_notice_sent": False}
+            position.pop("message_id", None)
+            self.state.setdefault("positions", {})[position_id] = position
+            self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "taken"
+            save_state(self.state)
+        channel = await self.ensure_positions_channel()
+        try:
+            snapshot = await asyncio.to_thread(position_snapshot, position)
+        except Exception:
+            LOG.exception("Premier suivi de position")
+            snapshot = None
+        message = await channel.send(embed=position_embed(position, snapshot),
+                                     view=PositionView(self, position_id),
+                                     allowed_mentions=discord.AllowedMentions.none())
+        async with self.lock:
+            position["message_id"] = message.id
+            position.pop("pending_message_until", None)
+            save_state(self.state)
+        link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message.id}"
+        await interaction.followup.send(f"Position ajoutée dans [#positions-meteo]({link}).", ephemeral=True)
+
+    async def register_closed(self, interaction: discord.Interaction, position_id: str, proceeds_text: str):
+        try:
+            proceeds = Decimal(proceeds_text.strip().replace(",", "."))
+            if not proceeds.is_finite() or not 0 <= proceeds <= 100000:
+                raise ValueError
+        except (ValueError, AttributeError):
+            await interaction.response.send_message("Indique le montant réellement récupéré en USDC.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.lock:
+            position = self.state.get("positions", {}).get(position_id)
+            if not position or position["status"] != "open" or position["owner_id"] != interaction.user.id:
+                await interaction.followup.send("Cette position n'est plus ouverte pour toi.", ephemeral=True)
+                return
+            position["status"] = "closed"
+            position["actual_proceeds_usdc"] = str(proceeds)
+            position["closed_at"] = datetime.now(timezone.utc).isoformat()
+            save_state(self.state)
+        channel = await self.ensure_positions_channel()
+        if position.get("message_id"):
+            await (await channel.fetch_message(position["message_id"])).edit(
+                embed=position_embed(position), view=None,
+                allowed_mentions=discord.AllowedMentions.none())
+        await interaction.followup.send("Vente enregistrée. Le résultat réel est affiché dans #positions-meteo.",
+                                        ephemeral=True)
+
+    async def position_loop(self):
+        while not self.is_closed():
+            for position_id, position in list(self.state.get("positions", {}).items()):
+                if position["status"] != "open":
+                    continue
+                if (not position.get("message_id") and position.get("pending_message_until")
+                        and datetime.fromisoformat(position["pending_message_until"]) > datetime.now(timezone.utc)):
+                    continue
+                try:
+                    snapshot = await asyncio.to_thread(position_snapshot, dict(position))
+                    if position["status"] != "open":
+                        continue
+                    channel = await self.ensure_positions_channel()
+                    if position.get("message_id"):
+                        message = await channel.fetch_message(position["message_id"])
+                        await message.edit(embed=position_embed(position, snapshot),
+                                           view=PositionView(self, position_id),
+                                           allowed_mentions=discord.AllowedMentions.none())
+                    else:
+                        message = await channel.send(embed=position_embed(position, snapshot),
+                                                     view=PositionView(self, position_id),
+                                                     allowed_mentions=discord.AllowedMentions.none())
+                        position["message_id"] = message.id
+                        position.pop("pending_message_until", None)
+                        save_state(self.state)
+                    analysis = snapshot["exit"]
+                    if analysis and analysis["review_sale"] and not position.get("sell_notice_sent"):
+                        await channel.send(
+                            f"<@{position['owner_id']}> 🔔 **Revente à examiner** · "
+                            f"{position['city']} {position['side']} {position['market_title']} : "
+                            f"vente estimée **{analysis['proceeds']:.2f} USDC**, "
+                            f"soit **{analysis['profit']:+.2f} USDC** après frais estimés. "
+                            f"[Voir la position]({message.jump_url}). Le prix peut changer.",
+                            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+                        position["sell_notice_sent"] = True
+                        save_state(self.state)
+                    if snapshot["won"] is not None and not position.get("resolution_notice_sent"):
+                        await channel.send(
+                            f"<@{position['owner_id']}> 🏁 Marché **{'gagnant' if snapshot['won'] else 'perdant'}** "
+                            f"pour [ta position météo]({message.jump_url}). Vérifie le règlement sur Polymarket.",
+                            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+                        position["resolution_notice_sent"] = True
+                        save_state(self.state)
+                except Exception:
+                    LOG.exception("Suivi position %s", position_id)
+            await asyncio.sleep(POSITION_REFRESH_SECONDS)
 
     async def ensure_city_channels(self):
         signal_channel = await self.channel("signals")
@@ -275,9 +489,13 @@ class WeatherBot(discord.Client):
     async def scan_loop(self):
         while not self.is_closed():
             now = datetime.now(timezone.utc)
+            try:
+                candidates, errors = await asyncio.to_thread(scan_sync, now)
+            except Exception as exc:
+                LOG.exception("Cycle de scan")
+                candidates, errors = [], [str(exc)]
             async with self.lock:
                 try:
-                    candidates, errors = await asyncio.to_thread(scan_sync, now)
                     sent = set(self.state["sent"])
                     for candidate in candidates:
                         if candidate["kind"] == "forecast":
@@ -289,8 +507,13 @@ class WeatherBot(discord.Client):
                             key = f"{candidate['city']}:{candidate['day']}"
                         if key in sent:
                             continue
-                        await (await self.channel("signals")).send(
-                            embed=alert_embed(candidate), allowed_mentions=discord.AllowedMentions.none())
+                        alert_id, metadata = alert_metadata(candidate)
+                        self.state.setdefault("alerts", {})[alert_id] = metadata
+                        save_state(self.state)
+                        message = await (await self.channel("signals")).send(
+                            embed=alert_embed(candidate), view=AlertView(self, alert_id),
+                            allowed_mentions=discord.AllowedMentions.none())
+                        metadata["message_id"] = message.id
                         self.state["sent"].append(key)
                         sent.add(key)
                         save_state(self.state)
