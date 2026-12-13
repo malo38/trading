@@ -31,7 +31,8 @@ from weather_strategy import (CITIES, PARIS, fetch_event, metar_text,
 from weather_odds import market_books, market_quote, yes_token
 from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
                                  market_fee, observation_window_ok, remaining_maxima)
-from position_tracking import entered_position, position_embed, position_snapshot, record_sale, sale_number, weather_notice
+from position_tracking import (entered_position, forecast_change, position_embed, position_snapshot,
+                               record_sale, sale_number, weather_notice)
 from position_ui import AlertView, PositionView
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -672,6 +673,9 @@ class WeatherBot(discord.Client):
         except Exception:
             LOG.exception("Premier suivi de position")
             snapshot = None
+        if snapshot and snapshot.get("forecast") and "last_forecast" not in position:
+            position["last_forecast"] = snapshot["forecast"]
+            save_state(self.state)
         message = await channel.send(embed=position_embed(position, snapshot),
                                      view=PositionView(self, position_id),
                                      allowed_mentions=discord.AllowedMentions.none())
@@ -701,6 +705,28 @@ class WeatherBot(discord.Client):
                 LOG.exception("Mise à jour de la fiche après vente %s", position_id)
         response = "Vente partielle enregistrée · solde en suivi." if quantity is not None else "Vente enregistrée · position clôturée."
         await interaction.followup.send(response, ephemeral=True)
+
+    async def notify_forecast_change(self, channel, position, snapshot, link):
+        current = snapshot.get("forecast")
+        if not current:
+            return
+        field = "forecast_notice"
+        if isinstance(position.get(field), dict):
+            await self.send_once(channel, position, field, position[field]["content"])
+        previous = position.get("last_forecast")
+        if previous == current:
+            return
+        position["last_forecast"] = current
+        if previous is None:
+            save_state(self.state)
+            return
+        notice = forecast_change(position, previous, current, snapshot["observed"])
+        if notice:
+            position.pop(field, None)
+            # send_once persists this new baseline and the pending mention together.
+            await self.send_once(channel, position, field, f"<@{position['owner_id']}> {notice}\n{link}")
+        else:
+            save_state(self.state)
 
     async def update_position(self, position_id, position):
         if position["status"] != "open":
@@ -755,6 +781,7 @@ class WeatherBot(discord.Client):
                 allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
             position["resolution_notice_sent"] = True
             save_state(self.state)
+        await self.notify_forecast_change(channel, position, snapshot, link)
 
     async def position_loop(self):
         while not self.is_closed():
