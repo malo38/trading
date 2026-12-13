@@ -418,9 +418,9 @@ class WeatherBot(discord.Client):
         await interaction.response.send_message("Noté : tu n'as pas pris cette position.", ephemeral=True)
 
     async def register_taken(self, interaction: discord.Interaction, alert_id: str,
-                             amount_text: str, price_text: str):
+                             amount_text: str, price_text: str, shares_text: str = ""):
         try:
-            entry = entered_position(amount_text, price_text)
+            entry = entered_position(amount_text, price_text, shares_text)
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
@@ -504,7 +504,11 @@ class WeatherBot(discord.Client):
                         and datetime.fromisoformat(position["pending_message_until"]) > datetime.now(timezone.utc)):
                     continue
                 try:
-                    snapshot = await asyncio.to_thread(position_snapshot, dict(position))
+                    try:
+                        snapshot = await asyncio.to_thread(position_snapshot, dict(position))
+                    except (requests.RequestException, ValueError, InvalidOperation):
+                        LOG.warning("Données de revente indisponibles pour %s", position_id)
+                        snapshot = None
                     if position["status"] != "open":
                         continue
                     channel = await self.ensure_positions_channel()
@@ -520,6 +524,8 @@ class WeatherBot(discord.Client):
                         position["message_id"] = message.id
                         position.pop("pending_message_until", None)
                         save_state(self.state)
+                    if snapshot is None:
+                        continue
                     analysis = snapshot["exit"]
                     if analysis and analysis["review_sale"] and not position.get("sell_notice_sent"):
                         await channel.send(
