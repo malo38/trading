@@ -385,7 +385,7 @@ class WeatherBot(discord.Client):
 
     async def setup_hook(self):
         for alert_id, alert in self.state.get("alerts", {}).items():
-            if alert.get("message_id"):
+            if alert.get("message_id") and "dismissal" not in alert:
                 self.add_view(AlertView(self, alert_id), message_id=alert["message_id"])
         for position_id, position in self.state.get("positions", {}).items():
             if position["status"] == "open" and position.get("message_id"):
@@ -506,6 +506,8 @@ class WeatherBot(discord.Client):
                     record = self.state.setdefault("alerts", {}).setdefault(alert_id, metadata)
                     if record.get("message_id") not in (None, message.id):
                         continue
+                if "dismissal" in record:
+                    continue
                 already_visible = any(getattr(button, "custom_id", None) == f"weather:watch:{alert_id}"
                                       for row in message.components for button in row.children)
                 footer = message.embeds[0].footer.text or ""
@@ -613,7 +615,9 @@ class WeatherBot(discord.Client):
                         content = (f"<@{watch['owner_id']}> 🔔 **{label}** · prix relevé **{number(reading.ask * 100)} ¢** "
                                    f"à <t:{int(checked.timestamp())}:T> · ton seuil **{number(target * 100)} ¢**.")
                     channel = await self.channel("signals")
-                    if content:
+                    if content and "dismissal" in alert:
+                        content += f" [Voir le marché](https://polymarket.com/event/{alert['event_slug']})"
+                    elif content:
                         link = channel.get_partial_message(alert["message_id"]).jump_url
                         content += f" [Voir l’alerte]({link})"
                     await self.send_once(channel, watch, "delivered", content)
@@ -622,14 +626,39 @@ class WeatherBot(discord.Client):
             except Exception:
                 LOG.exception("Notification de prix %s", key)
 
+    async def remove_handled_alert(self, alert):
+        removal = alert["dismissal"]
+        if removal.get("removed") or not alert.get("message_id"):
+            return
+        position_id = removal.get("position_id")
+        if position_id and not self.state["positions"][position_id].get("message_id"):
+            return
+        try:
+            channel = await self.channel("signals")
+            await channel.get_partial_message(alert["message_id"]).delete()
+        except discord.NotFound:
+            pass
+        except (discord.HTTPException, OSError):
+            LOG.warning("Retrait différé de l’alerte %s", alert["message_id"], exc_info=True)
+            return
+        removal["removed"] = True
+        self.live_cards.pop(alert["message_id"], None)
+        save_state(self.state)
+
     async def register_skipped(self, interaction: discord.Interaction, alert_id: str):
-        if alert_id not in self.state.get("alerts", {}):
+        alert = self.state.get("alerts", {}).get(alert_id)
+        if alert is None:
             await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
-            self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "skipped"
+            choices = self.state.setdefault("choices", {})
+            choice = choices.setdefault(f"{interaction.user.id}:{alert_id}", "skipped")
+            alert.setdefault("dismissal", {})
             save_state(self.state)
-        await interaction.response.send_message("Noté : tu n'as pas pris cette position.", ephemeral=True)
+        await self.remove_handled_alert(alert)
+        answer = "Alerte passée." if choice == "skipped" else "Ton achat est déjà enregistré."
+        await interaction.followup.send(answer, ephemeral=True, view=AlertView(self, alert_id, receipt=True))
 
     async def register_taken(self, interaction: discord.Interaction, alert_id: str,
                              amount_text: str, price_text: str, shares_text: str = ""):
@@ -642,7 +671,7 @@ class WeatherBot(discord.Client):
         if not alert:
             await interaction.response.send_message("Alerte introuvable.", ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             channel = await self.ensure_positions_channel()
         except discord.Forbidden:
@@ -652,11 +681,18 @@ class WeatherBot(discord.Client):
                 ephemeral=True)
             return
         async with self.lock:
+            choices = self.state.setdefault("choices", {})
+            choice_key = f"{interaction.user.id}:{alert_id}"
+            if "dismissal" in alert and choices.get(choice_key) == "skipped":
+                await interaction.followup.send("Tu as déjà passé cette alerte.", ephemeral=True)
+                return
             existing = next((position for position in self.state.get("positions", {}).values()
                              if position["alert_id"] == alert_id and position["owner_id"] == interaction.user.id
-                             and position["status"] == "open"), None)
+                             and (position["status"] == "open" or "dismissal" in alert)), None)
             if existing:
-                await interaction.followup.send("Cette position est déjà suivie dans #positions-meteo.", ephemeral=True)
+                alert.setdefault("dismissal", {"position_id": existing["id"]})
+                save_state(self.state)
+                await interaction.followup.send("Cette position est déjà enregistrée dans #positions-meteo.", ephemeral=True)
                 return
             position_id = uuid4().hex[:12]
             position = {**alert, **entry, "id": position_id, "alert_id": alert_id,
@@ -665,26 +701,36 @@ class WeatherBot(discord.Client):
                         "pending_message_until": (datetime.now(timezone.utc) + timedelta(seconds=45)).isoformat(),
                         "sell_notice_sent": False, "resolution_notice_sent": False}
             position.pop("message_id", None)
+            position.pop("dismissal", None)
             self.state.setdefault("positions", {})[position_id] = position
-            self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "taken"
+            choices[choice_key] = "taken"
+            alert.setdefault("dismissal", {"position_id": position_id})
             save_state(self.state)
-        try:
-            snapshot = await asyncio.to_thread(position_snapshot, position)
-        except Exception:
-            LOG.exception("Premier suivi de position")
-            snapshot = None
-        if snapshot and snapshot.get("forecast") and "last_forecast" not in position:
-            position["last_forecast"] = snapshot["forecast"]
-            save_state(self.state)
-        message = await channel.send(embed=position_embed(position, snapshot),
-                                     view=PositionView(self, position_id),
-                                     allowed_mentions=discord.AllowedMentions.none())
-        async with self.lock:
-            position["message_id"] = message.id
-            position.pop("pending_message_until", None)
-            save_state(self.state)
-        link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message.id}"
-        await interaction.followup.send(f"Position ajoutée dans [#positions-meteo]({link}).", ephemeral=True)
+        async with self.position_locks[position_id]:
+            if not position.get("message_id"):
+                try:
+                    snapshot = await asyncio.to_thread(position_snapshot, position)
+                except Exception:
+                    LOG.exception("Premier suivi de position")
+                    snapshot = None
+                if snapshot and snapshot.get("forecast"):
+                    position["last_forecast"] = snapshot["forecast"]
+                try:
+                    message = await channel.send(embed=position_embed(position, snapshot),
+                                                 view=PositionView(self, position_id),
+                                                 allowed_mentions=discord.AllowedMentions.none())
+                except (discord.HTTPException, OSError):
+                    LOG.warning("Publication différée de la position %s", position_id, exc_info=True)
+                    await interaction.followup.send("Achat enregistré. La fiche sera publiée dans #positions-meteo dès que possible.",
+                                                    ephemeral=True)
+                    return
+                position["message_id"] = message.id
+                position.pop("pending_message_until", None)
+                save_state(self.state)
+        link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{position['message_id']}"
+        await interaction.followup.send(f"Position ajoutée dans [#positions-meteo]({link}).", ephemeral=True,
+                                       view=AlertView(self, alert_id, receipt=True))
+        await self.remove_handled_alert(alert)
 
     async def register_sale(self, interaction, position_id, quantity, net, revision):
         await interaction.response.defer(ephemeral=True)
@@ -844,6 +890,9 @@ class WeatherBot(discord.Client):
     async def refresh_alert_prices(self, readings, checked):
         days = {city.slug: market_date(city, datetime.now(timezone.utc)).isoformat() for city in CITIES}
         for alert_id, alert in list(self.state.get("alerts", {}).items()):
+            if "dismissal" in alert:
+                await self.remove_handled_alert(alert)
+                continue
             message_id = alert.get("message_id")
             if not message_id or alert.get("live_finished"):
                 continue
