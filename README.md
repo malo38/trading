@@ -1,14 +1,15 @@
 # Alertes météo Polymarket
 
-Bot Discord de lecture seule : il repère les marchés de température maximale quotidienne dont une case est déjà dépassée par un relevé METAR ordinaire publié. Il indique quand examiner `NON` et donne un prix indicatif tiré du carnet. Il ne passe aucun ordre, ne crée aucune simulation et ne suit aucune position.
+Bot Discord de lecture seule : il envoie deux types d'alertes dans `alertes-cotes`. **RELEVÉ** signale un `NON` sur une case déjà dépassée par un METAR ordinaire officiel. **PRÉVISION** signale un `OUI` ou `NON` lorsque le maximum prévu par Open-Meteo diffère nettement d'une cote encore achetable. Une prévision reste incertaine et ne prouve pas qu'un pari est rentable. Le bot ne passe aucun ordre, ne crée aucune simulation et ne suit aucune position.
 
 ## Fonctionnement
 
 - Villes : Tokyo (RJTT), Séoul (RKSI), Shanghai (ZSPD), Paris (LFPB), Londres (EGLC), Madrid (LEMD).
-- Scan toutes les 2 minutes, de 12 h à 13 h 40 pour les villes asiatiques et de 19 h à 22 h pour les villes européennes, heure de Paris.
+- Scan des six villes toutes les 2 minutes, toute la journée. Les prévisions sont mises en cache dix minutes.
 - Lit les règles et la source de résolution de l'événement Polymarket, puis les METAR ordinaires de la station désignée. Exclut les SPECI, utilise la température en dixièmes dans la remarque `T` quand elle existe et applique l'arrondi du marché.
-- Vérifie que le marché accepte encore les ordres et que le carnet `NON` contient une offre récente suffisante. Le prix moyen est illustré pour un ordre hypothétique de 5 USDC, uniquement pour situer le niveau du marché.
-- Envoie au plus une alerte par ville et par date. L'historique des alertes est conservé dans `DATA_DIR/weather_alerts.json`.
+- Une alerte **PRÉVISION** nécessite un pic prévu qui n'est pas encore passé, à moins de 0,35 °C du centre d'une case entière. Elle considère le `OUI` sur cette case ou le `NON` sur une case séparée d'au moins 2 °C. Le meilleur prix d'achat doit être entre 10 et 45 ¢ et le prix moyen d'un achat complet de 5 USDC ne doit pas dépasser 45 ¢. Cette règle sert à sélectionner des cotes à examiner, pas à estimer une probabilité de victoire.
+- Vérifie que le marché accepte encore les ordres et que le carnet contient assez de parts pour un achat complet de 5 USDC. Le gain affiché n'existe que si la position gagne et si le prix reste disponible.
+- Envoie au plus une alerte **RELEVÉ** et deux alertes **PRÉVISION** par ville et par date. L'historique des alertes est conservé dans `DATA_DIR/weather_alerts.json`.
 
 Le relevé ou le carnet peuvent être corrigés ou changer après une alerte. L'utilisateur vérifie la source et le prix au moment de sa décision.
 

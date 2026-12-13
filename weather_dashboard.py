@@ -31,7 +31,7 @@ CATEGORY_NAME = "🌤️ MÉTÉO · VILLES"
 REFRESH_SECONDS = 30
 
 
-def forecast_peak(payload: dict, city: City, day) -> tuple[str, Decimal] | None:
+def forecast_peak_detail(payload: dict, city: City, day) -> tuple[str, Decimal, datetime] | None:
     if payload.get("timezone") != city.zone:
         raise ValueError("Fuseau de prévision inattendu")
     hourly = payload.get("hourly") or {}
@@ -54,7 +54,12 @@ def forecast_peak(payload: dict, city: City, day) -> tuple[str, Decimal] | None:
     when = ", ".join(f"{hour:%H} h" for hour in hours[:3])
     if len(hours) > 3:
         when += "…"
-    return when, maximum
+    return when, maximum, hours[0].replace(tzinfo=ZoneInfo(city.zone))
+
+
+def forecast_peak(payload: dict, city: City, day) -> tuple[str, Decimal] | None:
+    detail = forecast_peak_detail(payload, city, day)
+    return detail[:2] if detail else None
 
 
 def bracket_order(title: str) -> int:
@@ -98,7 +103,7 @@ def cached_forecast(city: City, day, bucket: int):
     payload = get_json(requests.Session(), "https://api.open-meteo.com/v1/forecast",
                        {"latitude": lat, "longitude": lon, "hourly": "temperature_2m",
                         "timezone": city.zone, "forecast_days": 1})
-    return forecast_peak(payload, city, day)
+    return forecast_peak_detail(payload, city, day)
 
 
 def collect_city(city: City, now: datetime) -> dict:

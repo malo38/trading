@@ -178,8 +178,8 @@ def eliminated_markets(event: dict, rounded_max: int) -> list[dict]:
     return result
 
 
-def quote_no(session: requests.Session, token: str, budget_usdc: Decimal,
-             fee_rate: Decimal = FEE_RATE) -> dict | None:
+def quote_buy(session: requests.Session, token: str, budget_usdc: Decimal,
+              fee_rate: Decimal = FEE_RATE) -> dict | None:
     book = get_json(session, "https://clob.polymarket.com/book", {"token_id": token})
     if str(book.get("asset_id")) != token:
         raise ValueError("Carnet associé à un autre jeton")
@@ -210,10 +210,13 @@ def quote_no(session: requests.Session, token: str, budget_usdc: Decimal,
         if remaining < Decimal("0.001"):
             break
     minimum = Decimal(str(book.get("min_order_size", "5")))
-    if shares < minimum or cost < Decimal("0.5"):
+    if shares < minimum or cost < budget_usdc - Decimal("0.01"):
         return None
     return {"shares": shares, "cost_usdc": cost, "fee_usdc": fee,
             "payout_usdc": shares - fee, "average_price": cost / shares, "levels": levels}
+
+
+quote_no = quote_buy
 
 
 def mark_no(session: requests.Session, token: str, shares: Decimal) -> dict | None:
