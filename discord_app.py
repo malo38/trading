@@ -5,23 +5,24 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import discord
 import requests
 
 from weather_dashboard import (CATEGORY_NAME, CHANNEL_SLUGS, REFRESH_SECONDS,
-                               CityOddsView, collect_city, make_embed)
+                               STATIONS, collect_city, make_embed)
 from weather_strategy import (CITIES, PARIS, fetch_event, get_text,
                               market_date, parse_reports, quote_buy, settled_no,
                               rounded_celsius, verified_source, buy_book)
-from weather_odds import (live_quote, market_label, money, net_result, percent, price_label,
-                         temperature, winning_condition, yes_token)
+from weather_odds import cents, live_quote, percent, yes_token
 from weather_probability import (FORECAST_MARGIN, OBSERVED_MARGIN, buy_limit, chance, ensemble,
                                  market_fee, observation_window_ok, remaining_maxima)
 from position_tracking import entered_position, position_embed, position_snapshot
@@ -79,30 +80,19 @@ def valuation(estimate, rate, tick):
             "price_limit": buy_limit(probability, margin, rate, tick)}
 
 
-def chances_text(probability, hits, members):
-    if not members:
-        outcome = "gagnant" if Decimal(probability) else "perdant"
-        return f"Le relevé officiel rend ce pari **{outcome} si la mesure reste valide**."
-    if hits == members:
-        return (f"Les **{members} scénarios météo** donnent tous ce pari gagnant. "
-                "Même quand tous sont d’accord, la météo peut les démentir.")
-    if hits == 0:
-        return f"**Aucun des {members} scénarios météo** ne donne ce pari gagnant. La prévision peut changer."
-    return (f"Le modèle donne **environ {percent(Decimal(probability))} de chances** à ce pari "
-            f"({hits} scénarios favorables sur {members}).")
-
-
-def buy_prices(limit, quote):
-    limit = Decimal(limit)
-    lines = []
-    if quote is not None:
-        lines.append(f"Au relevé, une part coûtait en moyenne **{price_label(Decimal(quote))}** pour un achat de 5 USDC de parts.")
-    if limit <= 0:
-        lines.append("Avec les frais et la marge de prudence, aucun prix d’achat ne convient actuellement.")
+def estimate_text(value, side):
+    if value["members"]:
+        basis = (f"**≈ {value['probability'] * 100:.0f} %** · "
+                 f"{value['hits']}/{value['members']} scénarios météo favorables (estimation brute du modèle)")
     else:
-        lines.append(f"Si tu gardes le pari jusqu’au résultat, le bot fixe la limite à **{price_label(limit)} par part**. "
-                     "Au-dessus, il juge le pari trop cher.")
-    return " ".join(lines)
+        basis = ("**100 % si le relevé reste valable**" if value["probability"]
+                 else "**0 % si le relevé reste valable**")
+    if value["price_limit"] <= 0:
+        limit = "Aucun prix d’achat positif avec la marge retenue."
+    else:
+        limit = f"**Prix limite du {side} : {value['price_limit'] * 100:.2f} ¢** par part."
+    return (f"Chances du {side} : {basis}.\n{limit} "
+            f"Frais d’achat et marge de {value['margin'] * 100:.0f} ¢ pris en compte, pour une détention jusqu’au règlement.")
 
 
 def inspect_city(city, now: datetime) -> list[dict]:
@@ -159,7 +149,7 @@ def current_estimate(alert):
     city = next(c for c in CITIES if c.slug == alert["city_slug"])
     day = date.fromisoformat(alert["day"])
     if day != market_date(city, now):
-        return "La journée de ce pari est terminée. Ouvre **Bilan** pour voir si le résultat est connu."
+        return "La journée de ce marché est terminée. Son résultat figure dans Bilan."
     with requests.Session() as session:
         event = fetch_event(session, city, day)
         market = next((m for m in event["markets"] if str(m["id"]) == alert["market_id"]), None)
@@ -170,62 +160,88 @@ def current_estimate(alert):
         estimate = chance(alert["market_title"], alert["side"],
                           rounded_celsius(highest["temperature"]) if highest else None, maxima)
         if estimate is None or rate is None:
-            return "Il manque les relevés météo ou les frais du marché. Le bot ne peut pas donner de prix maximum fiable pour le moment."
+            return "Données météo ou frais insuffisants pour calculer un prix limite maintenant."
         book = buy_book(session, alert["token"])
         value = valuation(estimate, rate, Decimal(str(book.get("tick_size"))))
         quote = quote_buy(session, alert["token"], Decimal("5"), rate, book=book)
-        if not quote:
-            verdict = "Le bot ne peut pas vérifier un achat complet de 5 USDC aux prix disponibles."
-        elif quote["levels"][-1][0] <= value["price_limit"]:
-            verdict = "Au moment de la vérification, toutes ces parts étaient dans la limite."
-        else:
-            verdict = "Attention, acheter toutes ces parts dépasserait la limite sur au moins une part."
-        return (f"**{city.name} · {alert['side']} sur {market_label(alert['market_title'])}**\n"
-                + winning_condition(alert["market_title"], alert["side"]) + "\n\n"
-                + chances_text(value["probability"], value["hits"], value["members"]) + "\n\n"
-                + buy_prices(value["price_limit"], quote["average_price"] if quote else None) + "\n" + verdict
-                + f"\n_Vérifié le {now.astimezone(PARIS):%d/%m à %H:%M} (Paris)._")
+        indication = "Achat complet de 5 USDC indisponible dans le carnet vérifié."
+        if quote:
+            comparison = ("dans la limite" if quote["levels"][-1][0] <= value["price_limit"]
+                          else "au-dessus de la limite pour tout ou partie des parts")
+            indication = f"Pour 5 USDC de parts maintenant : **{quote['average_price'] * 100:.2f} ¢** en moyenne, {comparison}."
+        return (f"**{city.name} · {alert['side']} sur {alert['market_title']}**\n"
+                + estimate_text(value, alert["side"]) + "\n" + indication)
 
 
-def alert_embed(alert: dict) -> discord.Embed:
-    forecast = alert["kind"] == "forecast"
-    kind = "🔭 PRÉVISION" if forecast else "🌡️ RELEVÉ"
-    title = alert["market_title"]
+def alert_embed(candidate: dict) -> discord.Embed:
+    quote = candidate["quote"]
+    forecast = candidate["kind"] == "forecast"
+    side = candidate.get("side", "NON")
     embed = discord.Embed(
-        title=f"{kind} · {alert['city']} · {alert['side']} sur {market_label(title)}",
-        url=f"https://polymarket.com/event/{alert['event_slug']}",
-        description=winning_condition(title, alert["side"]),
+        title=(f"🔭 PRÉVISION · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"
+               if forecast else f"🌡️ RELEVÉ · {candidate['city']} · {side} sur {candidate['market']['groupItemTitle']}"),
+        url=f"https://polymarket.com/event/{candidate['event']['slug']}",
+        description=("Les scénarios météo et le relevé officiel favorisent ce prix. "
+                     "Ce n'est pas confirmé : à examiner, pas une certitude."
+                     if forecast else "Seuil atteint selon le relevé officiel actuel." if side == "OUI"
+                     else "Case déjà dépassée par un relevé officiel. Cote à vérifier avant toute décision."),
         color=discord.Color.orange() if forecast else discord.Color.green())
-    evidence = []
-    if alert.get("max_temp") is not None:
-        high = Decimal(alert["max_temp"])
-        rounded = rounded_celsius(high)
-        rounding = f" ({rounded} °C après arrondi)" if high != rounded else ""
-        evidence.append(f"La station a déjà mesuré **{temperature(high)}**{rounding}.")
-    if forecast and alert.get("signal_peak") is not None:
-        evidence.append(f"Le maximum le plus fréquent dans les prévisions est **{temperature(alert['signal_peak'])}**.")
-    if "probability" in alert:
-        evidence.append(chances_text(alert["probability"], alert["hits"], alert["members"]))
-    if not evidence and alert.get("forecast_temp") is not None:
-        evidence.append(f"À l’envoi, le maximum prévu était de **{temperature(alert['forecast_temp'])}**.")
-    if evidence:
-        embed.add_field(name="Pourquoi cette alerte ?", value=" ".join(evidence), inline=False)
-    if alert.get("price_limit") is not None:
-        embed.add_field(name="Quel prix regarder sur Polymarket ?",
-                        value=buy_prices(alert["price_limit"], alert.get("quoted_price")), inline=False)
-    elif alert.get("quoted_price") is not None:
-        embed.add_field(name="Prix à l’envoi", value=f"{price_label(Decimal(alert['quoted_price']))} par part.",
-                        inline=False)
-    if alert.get("probability") is None or alert.get("price_limit") is None:
-        embed.add_field(name="Ancienne alerte", value="Les chances et le prix maximum de l’époque ne sont pas "
-                        "tous connus. « Comprendre ce pari » permet de relire le message d’origine.", inline=False)
-    day = date.fromisoformat(alert["day"])
-    footer = f"Pari du {day:%d/%m} (date locale)"
-    if alert.get("quoted_at"):
-        seen = datetime.fromisoformat(alert["quoted_at"]).astimezone(PARIS)
-        footer += f" · Prix relevé le {seen:%d/%m à %H:%M} (Paris)"
-    embed.set_footer(text=footer)
+    value = candidate["value"]
+    embed.add_field(name=f"Estimation du {side}", value=estimate_text(value, side) if value else
+                    "Estimation à l’envoi non archivée.", inline=False)
+    observed = "Relevé à l’envoi non archivé."
+    if candidate["max_temp"] is not None:
+        observed = f"{STATIONS[candidate['station']][0]} : **{candidate['max_temp']} °C**"
+        if candidate["max_time"]:
+            zone = next(c.zone for c in CITIES if c.station == candidate["station"])
+            obs = datetime.fromisoformat(candidate["max_time"]).astimezone(ZoneInfo(zone))
+            observed += f" à {obs:%H:%M} (heure locale)."
+    embed.add_field(name="Maximum déjà observé", value=observed, inline=False)
+    displayed = candidate["displayed"]
+    odds = "Cotes OUI et NON à l’envoi non archivées."
+    if "yes" in displayed:
+        odds = (f"Case : **{percent(displayed['yes'])}**\n"
+                f"Acheter OUI : **{cents(displayed['yes_ask'], displayed['tick'])}** · "
+                f"Acheter NON : **{cents(displayed['no_ask'], displayed['tick'])}**")
+    embed.add_field(name="Cotes Polymarket", value=odds, inline=False)
+    price_text = "Prix d’achat à l’envoi non archivé."
+    if quote:
+        price_text = f"**{quote['average_price'] * 100:.1f} ¢** par part pour 5 USDC de parts, hors frais d’achat."
+        if "payout_usdc" in quote:
+            gain = quote["payout_usdc"] - quote["cost_usdc"]
+            price_text += (f"\nPour 5 USDC : gain théorique **+{gain:.2f} USDC** après frais estimés, "
+                           f"si le {side} gagne et si le carnet reste identique.")
+        else:
+            price_text += "\nGain théorique après frais à l’envoi non archivé."
+    embed.add_field(name=f"Prix d'achat du {side}", value=price_text, inline=False)
+    embed.add_field(name="Ton choix", value=(
+        "**Oui, je l'ai prise** après ton achat réel : saisis le montant et le prix payés. "
+        "**Non, je passe** pour ignorer l'alerte."), inline=False)
+    if displayed.get("timestamp"):
+        seen = displayed["timestamp"].astimezone(PARIS)
+        embed.set_footer(text=f"Carnet relevé à {seen:%H:%M:%S} (Paris) · Prix susceptibles de changer · Aucun achat automatique")
+    else:
+        embed.set_footer(text="Prix susceptibles de changer · Aucun achat automatique")
     return embed
+
+
+def restored_alert_embed(record, city):
+    """Use the original card or only the values captured when the alert was sent."""
+    if record.get("original_embed"):
+        return discord.Embed.from_dict(record["original_embed"])
+    value = None
+    if all(record.get(key) is not None for key in ("probability", "margin", "price_limit", "hits", "members")):
+        value = {key: Decimal(record[key]) for key in ("probability", "margin", "price_limit")}
+        value.update(hits=record["hits"], members=record["members"])
+    price = record.get("quoted_price")
+    stamp = record.get("quoted_at")
+    return alert_embed({
+        "city": city.name, "station": city.station, "kind": record["kind"], "side": record["side"],
+        "market": {"groupItemTitle": record["market_title"]}, "event": {"slug": record["event_slug"]},
+        "value": value, "max_temp": record.get("max_temp"), "max_time": record.get("max_time"),
+        "quote": {"average_price": Decimal(price)} if price is not None else None,
+        "displayed": {"timestamp": datetime.fromisoformat(stamp) if stamp else None},
+    })
 
 
 def alert_metadata(candidate: dict) -> tuple[str, dict]:
@@ -299,14 +315,11 @@ class WeatherBot(discord.Client):
         self.lock = asyncio.Lock()
         self.task = None
         self.dashboard_task = None
-        self.city_snapshots = {}
         self.position_task = None
         self.results_task = None
         self.backfilled = False
 
     async def setup_hook(self):
-        for slug, message_id in self.state.get("city_message_ids", {}).items():
-            self.add_view(CityOddsView(self.city_snapshots, slug), message_id=message_id)
         for alert_id, alert in self.state.get("alerts", {}).items():
             if alert.get("message_id"):
                 self.add_view(AlertView(self, alert_id), message_id=alert["message_id"])
@@ -325,7 +338,13 @@ class WeatherBot(discord.Client):
         if not self.backfilled:
             self.backfilled = True
             try:
-                await self.backfill_recent_alerts()
+                restoring = not self.state.get("detailed_messages_restored")
+                alerts_ok = await self.backfill_recent_alerts(limit=None if restoring else 30)
+                if restoring:
+                    await self.restore_closed_cards()
+                    if alerts_ok:
+                        self.state["detailed_messages_restored"] = True
+                        save_state(self.state)
             except Exception:
                 LOG.exception("Reprise des boutons d'alerte")
         if self.task is None or self.task.done():
@@ -374,12 +393,29 @@ class WeatherBot(discord.Client):
             save_state(self.state)
         return channel
 
-    async def backfill_recent_alerts(self):
-        """Refresh recent alert cards in place while preserving their original quotes."""
+    async def restore_closed_cards(self):
+        positions = [p for p in self.state.get("positions", {}).values()
+                     if p["status"] == "closed" and p.get("message_id")]
+        if not positions:
+            return
+        channel = await self.ensure_positions_channel()
+        for position in positions:
+            try:
+                message = await channel.fetch_message(position["message_id"])
+            except discord.NotFound:
+                continue
+            if (message.author.id == self.user.id and message.embeds and
+                    (message.embeds[0].title or "").startswith("✅ Vendue / encaissée ·")):
+                await message.edit(embed=position_embed(position), view=None,
+                                   allowed_mentions=discord.AllowedMentions.none())
+
+    async def backfill_recent_alerts(self, limit=30):
+        """Restore edited alerts in place and attach controls to older alerts."""
+        success = True
         channel = await self.channel("signals")
         by_message = {record["message_id"]: key for key, record in self.state.get("alerts", {}).items()
                       if record.get("message_id")}
-        async for message in channel.history(limit=30):
+        async for message in channel.history(limit=limit):
             if message.author.id != self.user.id or not message.embeds:
                 continue
             title = message.embeds[0].title or ""
@@ -397,7 +433,8 @@ class WeatherBot(discord.Client):
                 else:
                     day = market_date(city, message.created_at)
                     event = await asyncio.to_thread(fetch_event, requests.Session(), city, day)
-                    market = next(m for m in event["markets"] if market_label(m.get("groupItemTitle", "")) == market_label(market_title))
+                    lookup_title = market_title.replace(" °C", "°C").replace(" ou plus", " or higher").replace(" ou moins", " or below")
+                    market = next(m for m in event["markets"] if m.get("groupItemTitle") == lookup_title)
                     candidate = {"kind": "forecast" if "PRÉVISION" in parts[0] else "confirmed",
                                  "city": city.name, "day": day.isoformat(), "market": market,
                                  "side": side, "event": event}
@@ -405,18 +442,24 @@ class WeatherBot(discord.Client):
                     record = self.state.setdefault("alerts", {}).setdefault(alert_id, metadata)
                     if record.get("message_id") not in (None, message.id):
                         continue
-                already_visible = any(getattr(button, "custom_id", None) == f"weather:help:{alert_id}"
+                already_visible = any(getattr(button, "custom_id", None) == f"weather:estimate:{alert_id}"
                                       for row in message.components for button in row.children)
-                if record.get("message_id") and already_visible:
+                footer = message.embeds[0].footer.text or ""
+                reformatted = (footer.startswith(("Prix du ", "Pari du ")) or
+                               (message.embeds[0].description or "").startswith("Chances de gagner ·"))
+                help_button = any(getattr(button, "custom_id", None) == f"weather:help:{alert_id}"
+                                  for row in message.components for button in row.children)
+                if record.get("message_id") and already_visible and not (reformatted or help_button):
                     continue
-                if record.get("probability") is None or record.get("price_limit") is None:
-                    record.setdefault("original_embed", message.embeds[0].to_dict())
                 record["message_id"] = message.id
                 record["sent_at"] = message.created_at.isoformat()
                 save_state(self.state)
-                await message.edit(view=AlertView(self, alert_id), embed=alert_embed(record))
+                edits = {"embed": restored_alert_embed(record, city)} if reformatted else {}
+                await message.edit(view=AlertView(self, alert_id), **edits)
             except Exception:
+                success = False
                 LOG.exception("Boutons sur une ancienne alerte")
+        return success
 
     async def show_estimate(self, interaction, alert_id):
         await interaction.response.defer(ephemeral=True)
@@ -428,7 +471,7 @@ class WeatherBot(discord.Client):
                 answer = await asyncio.to_thread(current_estimate, alert)
             except (requests.RequestException, InvalidOperation, ValueError):
                 LOG.exception("Estimation indisponible pour %s", alert_id)
-                answer = "Estimation indisponible. Réessaie dans un instant."
+                answer = "Estimation momentanément indisponible. Réessaie dans quelques minutes."
         await interaction.followup.send(answer, ephemeral=True)
 
     async def register_skipped(self, interaction: discord.Interaction, alert_id: str):
@@ -438,7 +481,7 @@ class WeatherBot(discord.Client):
         async with self.lock:
             self.state.setdefault("choices", {})[f"{interaction.user.id}:{alert_id}"] = "skipped"
             save_state(self.state)
-        await interaction.response.send_message("Tu as passé cette alerte.", ephemeral=True)
+        await interaction.response.send_message("Noté : tu n'as pas pris cette position.", ephemeral=True)
 
     async def register_taken(self, interaction: discord.Interaction, alert_id: str,
                              amount_text: str, price_text: str, shares_text: str = ""):
@@ -456,7 +499,8 @@ class WeatherBot(discord.Client):
             channel = await self.ensure_positions_channel()
         except discord.Forbidden:
             await interaction.followup.send(
-                "Position non enregistrée. Crée #positions-meteo dans la catégorie des alertes, puis réessaie.",
+                "Je ne peux pas créer #positions-meteo avec mes permissions actuelles. "
+                "Crée ce salon dans la catégorie des alertes, puis réessaie ; aucune position n'a été enregistrée.",
                 ephemeral=True)
             return
         async with self.lock:
@@ -489,7 +533,7 @@ class WeatherBot(discord.Client):
             position.pop("pending_message_until", None)
             save_state(self.state)
         link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message.id}"
-        await interaction.followup.send(f"Ton achat est enregistré. [Voir ta fiche et ta valeur de revente]({link}).", ephemeral=True)
+        await interaction.followup.send(f"Position ajoutée dans [#positions-meteo]({link}).", ephemeral=True)
 
     async def register_closed(self, interaction: discord.Interaction, position_id: str, proceeds_text: str):
         try:
@@ -514,7 +558,7 @@ class WeatherBot(discord.Client):
             await (await channel.fetch_message(position["message_id"])).edit(
                 embed=position_embed(position), view=None,
                 allowed_mentions=discord.AllowedMentions.none())
-        await interaction.followup.send("Vente enregistrée dans #positions-meteo.",
+        await interaction.followup.send("Vente enregistrée. Le résultat réel est affiché dans #positions-meteo.",
                                         ephemeral=True)
 
     async def position_loop(self):
@@ -551,17 +595,18 @@ class WeatherBot(discord.Client):
                     analysis = snapshot["exit"]
                     if analysis and analysis["review_sale"] and not position.get("sell_notice_sent"):
                         await channel.send(
-                            f"<@{position['owner_id']}> 🔔 Revente à examiner · "
-                            f"[{position['city']} · {position['side']} {market_label(position['market_title'])}]({message.jump_url})\n"
-                            f"Si tu vends toutes tes parts au prix disponible, tu récupérerais environ **{money(analysis['proceeds'])}** après frais, "
-                            f"soit **{net_result(analysis['profit'])}** sur ta mise.",
+                            f"<@{position['owner_id']}> 🔔 **Revente à examiner** · "
+                            f"{position['city']} {position['side']} {position['market_title']} : "
+                            f"vente estimée **{analysis['proceeds']:.2f} USDC**, "
+                            f"soit **{analysis['profit']:+.2f} USDC** après frais estimés. "
+                            f"[Voir la position]({message.jump_url}). Le prix peut changer.",
                             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
                         position["sell_notice_sent"] = True
                         save_state(self.state)
                     if snapshot["won"] is not None and not position.get("resolution_notice_sent"):
                         await channel.send(
-                            f"<@{position['owner_id']}> 🏁 Ton pari est **{'gagnant' if snapshot['won'] else 'perdant'}** "
-                            f"· [{position['city']} · {position['side']} {market_label(position['market_title'])}]({message.jump_url})",
+                            f"<@{position['owner_id']}> 🏁 Marché **{'gagnant' if snapshot['won'] else 'perdant'}** "
+                            f"pour [ta position météo]({message.jump_url}). Vérifie le règlement sur Polymarket.",
                             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
                         position["resolution_notice_sent"] = True
                         save_state(self.state)
@@ -597,19 +642,17 @@ class WeatherBot(discord.Client):
                         if isinstance(snapshot, Exception):
                             raise snapshot
                         embed = make_embed(snapshot)
-                        self.city_snapshots[city.slug] = snapshot
-                        view = CityOddsView(self.city_snapshots, city.slug)
                         channel_id = self.state["city_channels"][city.slug]
                         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
                         old_id = self.state["city_message_ids"].get(city.slug)
                         if old_id:
                             try:
                                 await (await channel.fetch_message(old_id)).edit(
-                                    embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                                    embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
                                 continue
                             except discord.NotFound:
                                 pass
-                        message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                        message = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                         self.state["city_message_ids"][city.slug] = message.id
                         save_state(self.state)
                     except Exception:
@@ -648,7 +691,7 @@ class WeatherBot(discord.Client):
                         self.state.setdefault("alerts", {})[alert_id] = metadata
                         save_state(self.state)
                         message = await (await self.channel("signals")).send(
-                            embed=alert_embed(metadata), view=AlertView(self, alert_id),
+                            embed=alert_embed(candidate), view=AlertView(self, alert_id),
                             allowed_mentions=discord.AllowedMentions.none())
                         metadata["sent_at"] = message.created_at.isoformat()
                         metadata["message_id"] = message.id

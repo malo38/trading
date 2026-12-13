@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
@@ -24,8 +23,7 @@ def percent(value: Decimal) -> str:
         return "> 99 %"
     precision = Decimal("0.1") if value < Decimal("0.03") or value > Decimal("0.97") else Decimal("1")
     number = f"{(value * 100).quantize(precision, rounding=ROUND_HALF_UP):f}"
-    number = number.rstrip("0").rstrip(".") if "." in number else number
-    return number.replace(".", ",") + " %"
+    return (number.rstrip("0").rstrip(".") if "." in number else number) + " %"
 
 
 def cents(value: Decimal | None, tick: Decimal) -> str:
@@ -33,50 +31,7 @@ def cents(value: Decimal | None, tick: Decimal) -> str:
     if value is None or value >= Decimal("0.999"):
         return "—"
     places = max(0, -tick.as_tuple().exponent - 2)
-    return f"{value * 100:.{places}f} ¢".replace(".", ",")
-
-
-def market_label(title: str) -> str:
-    return title.replace(" °C", "°C").replace("°C", " °C").replace(" or higher", " ou plus").replace(" or below", " ou moins")
-
-
-def winning_condition(title: str, side: str) -> str:
-    """Explain a bracket using the market's final, rounded daily maximum."""
-    match = re.fullmatch(r"(-?\d+)°C(?: or (higher|below))?", title)
-    if not match or side not in ("OUI", "NON"):
-        return f"Vérifie la condition « {market_label(title)} » du côté {side} sur Polymarket."
-    value, kind = match.groups()
-    comparisons = {
-        None: (f"exactement {value} °C", f"différent de {value} °C"),
-        "higher": (f"d’au moins {value} °C", f"inférieur à {value} °C"),
-        "below": (f"de {value} °C ou moins", f"supérieur à {value} °C"),
-    }
-    comparison = comparisons[kind][side == "NON"]
-    condition = f"Tu gagnes si le maximum officiel de la journée est **{comparison}**."
-    if kind is None and side == "NON":
-        degree = int(value)
-        condition += f" Par exemple, {degree - 1} °C et {degree + 1} °C font tous les deux gagner ce pari."
-    return condition
-
-
-def net_result(change: Decimal) -> str:
-    if change.quantize(Decimal("0.01")) == 0:
-        return "0,00 USDC de gain ou de perte"
-    return f"{money(abs(change))} de {'bénéfice' if change > 0 else 'perte'}"
-
-
-def temperature(value) -> str:
-    return f"{str(value).replace('.', ',')} °C"
-
-
-def price_label(price: Decimal) -> str:
-    cents_text = f"{price * 100:.2f}".rstrip("0").rstrip(".")
-    return cents_text.replace(".", ",") + " ¢"
-
-
-def money(amount: Decimal, signed: bool = False) -> str:
-    number = f"{amount:+.2f}" if signed else f"{amount:.2f}"
-    return number.replace(".", ",") + " USDC"
+    return f"{value * 100:.{places}f} ¢"
 
 
 def yes_token(market: dict) -> str | None:

@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import unittest
+
+import discord
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 os.environ.setdefault("DISCORD_SIGNALS_CHANNEL_ID", "1")
 
 from discord_app import (WeatherBot, alert_embed, alert_metadata, inspect_city, record_results,
-                        chances_text, current_estimate, signal_already_published)
+                        signal_already_published)
 from position_ui import AlertView
 from weather_strategy import CITIES
 
@@ -41,14 +43,12 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["kind"], "forecast")
         self.assertEqual(alert_metadata(found[0])[1]["signal_peak"], 15)
-        embed = alert_embed(alert_metadata(found[0])[1]).to_dict()
+        embed = alert_embed(found[0]).to_dict()
         self.assertIn("PRÉVISION", embed["title"])
-        self.assertIn("exactement 14 °C", embed["description"])
-        evidence, price = embed["fields"]
-        for expected in ("45 % de chances", "18 scénarios favorables sur 40", "12 °C"):
-            self.assertIn(expected, evidence["value"])
-        self.assertIn("coûtait en moyenne **33 ¢**", price["value"])
-        self.assertIn("fixe la limite à **40 ¢ par part**", price["value"])
+        self.assertIn("pas une certitude", embed["description"])
+        self.assertIn("33", embed["fields"][3]["value"])
+        self.assertIn("45 %", embed["fields"][0]["value"])
+        self.assertIn("40.00 ¢", embed["fields"][0]["value"])
 
     def test_single_forecast_alert_even_after_restart_and_price_change(self):
         day = datetime.now(timezone.utc).date().isoformat()
@@ -111,10 +111,8 @@ class AlertTests(unittest.TestCase):
             metar.return_value = "RJTT 130900Z 00000KT 15/01 RMK T01450010"
             found, = inspect_city(CITIES[0], now)
             self.assertEqual(buy.call_args.args[1], "123")
+            self.assertIn("OUI sur 15°C or higher", alert_embed(found).title)
             key, record = alert_metadata(found)
-            self.assertIn("OUI sur 15 °C ou plus", alert_embed(record).title)
-            self.assertIn("d’au moins 15 °C", alert_embed(record).description)
-            self.assertIn("gagnant si la mesure reste valide", alert_embed(record).fields[0].value)
             self.assertEqual((key, record["token"], record["quoted_price"], record["max_temp"]),
                              ("c-42", "123", "0.90", "14.5"))
             buy.return_value = None
@@ -145,73 +143,54 @@ class AlertTests(unittest.TestCase):
             self.assertTrue(response.kwargs["ephemeral"])
             return response.args[0]
         summary = asyncio.run(click())
-        for expected in ("81 ¢", "relevés · 1 gagnée, 0 perdue, 1 en attente",
-                         "prévisions · 0 gagnée, 1 perdue", "0,80 USDC de perte"):
+        for expected in ("81.00 ¢", "Relevés · Réussites : 1 · Échecs : 0 · En attente : 1",
+                         "Prévisions · Réussites : 0 · Échecs : 1", "-0.80 USDC"):
             self.assertIn(expected, summary)
 
-    def test_unanimity_is_a_model_count_and_not_certain_winnings(self):
-        for probability, hits in ((1, 40), (0, 0)):
-            text = chances_text(probability, hits, 40)
-            self.assertIn("40 scénarios", text)
-            self.assertNotIn("100 %", text)
-            self.assertNotIn("0 %", text)
-        self.assertIn("perdant si la mesure reste valide", chances_text(0, 0, 0))
-
-    def test_refresh_warns_when_last_share_is_above_limit_or_no_full_quote(self):
-        alert = {"city_slug": "madrid", "market_title": "12°C", "side": "OUI",
-                 "market_id": "42", "token": "123", "day": "2026-12-13"}
-        market = {"id": 42, "acceptingOrders": True, "feesEnabled": False}
-        with (patch("discord_app.market_date", return_value=datetime.fromisoformat(alert["day"]).date()),
-              patch("discord_app.fetch_event", return_value={"markets": [market]}),
-              patch("discord_app.city_evidence", return_value=({"temperature": Decimal(10)}, {12: 25, 13: 25})),
-              patch("discord_app.buy_book", return_value={"tick_size": "0.01"}),
-              patch("discord_app.quote_buy") as quote):
-            quote.return_value = {"average_price": Decimal(".42"), "levels": [(Decimal(".46"), 10)]}
-            refreshed = current_estimate(alert)
-            for detail in ("exactement 12 °C", "25 scénarios favorables sur 50", "42 ¢", "45 ¢",
-                           "dépasserait la limite", "Vérifié"):
-                self.assertIn(detail, refreshed)
-            quote.return_value = None
-            self.assertIn("ne peut pas vérifier", current_estimate(alert))
-
-    def test_help_reads_the_existing_bet_without_registering_a_trade(self):
-        alert = {"city": "Madrid", "side": "NON", "market_title": "13°C", "quoted_price": "0.33"}
-        state = {"alerts": {"a": alert}}
-        async def click():
-            view = AlertView(Mock(state=state), "a")
-            button = next(b for b in view.children if b.label == "Comprendre ce pari")
-            response = AsyncMock()
-            await button.callback(Mock(response=response))
-            self.assertTrue(response.send_message.await_args.kwargs["ephemeral"])
-            return response.send_message.await_args.args[0]
-        message = asyncio.run(click())
-        for detail in ("différent de 13 °C", "12 °C et 14 °C", "0,33 USDC", "J’ai déjà acheté"):
-            self.assertIn(detail, message)
-        self.assertNotIn("positions", state)
-
-    def test_rewrites_existing_cards_once_and_preserves_legacy_evidence(self):
-        async def migrate():
-            record = {"city": "Madrid", "side": "NON", "market_title": "13°C",
-                      "kind": "forecast", "event_slug": "x", "day": "2026-12-13", "message_id": 1}
-            from discord import Embed
-            original = Embed(title="🔭 PRÉVISION · Madrid · NON sur 13 °C", description="Prévision d’origine.")
-            msg = Mock(id=1, author=Mock(id=9), created_at=datetime.now(timezone.utc), embeds=[original],
-                       components=[], edit=AsyncMock())
+    def test_restore_changes_existing_cards_once_and_keeps_archived_quotes(self):
+        old = discord.Embed(title="🌡️ RELEVÉ · Madrid · OUI sur 15°C or higher")
+        old.add_field(name="Cotes Polymarket", value="Case : **73 %**")
+        records = {
+            "c-1": {"city": "Madrid", "side": "OUI", "market_title": "15°C or higher",
+                    "kind": "confirmed", "message_id": 1, "original_embed": old.to_dict()},
+            "f-2": {"city": "Madrid", "side": "NON", "market_title": "13°C", "kind": "forecast",
+                    "event_slug": "example", "message_id": 2, "quoted_price": "0.36",
+                    "quoted_at": "2026-12-13T10:00:00+00:00", "max_temp": "11", "max_time": None,
+                    "probability": "0.82", "price_limit": "0.76", "margin": "0.05", "hits": 33, "members": 40}}
+        async def run():
+            messages = []
+            for key, record in records.items():
+                embed = discord.Embed(title=f"{'🌡️ RELEVÉ' if key == 'c-1' else '🔭 PRÉVISION'} · Madrid · "
+                                            f"{record['side']} sur {record['market_title']}")
+                embed.set_footer(text="Pari du 13/12" if key == "c-1" else "Prix du 13/12")
+                msg = Mock(id=record["message_id"], author=Mock(id=9), created_at=datetime.now(timezone.utc),
+                           embeds=[embed], components=[], edit=AsyncMock())
+                messages.append(msg)
             async def history(limit):
-                yield msg
-            channel = Mock(history=history)
-            app = Mock(state={"alerts": {"f-1": record}}, user=Mock(id=9), channel=AsyncMock(return_value=channel))
-            with patch("discord_app.save_state"):
-                await WeatherBot.backfill_recent_alerts(app)
-                rebuilt = msg.edit.await_args.kwargs["embed"]
-                self.assertIn("différent de 13 °C", rebuilt.description)
-                self.assertIn("Ancienne alerte", [f.name for f in rebuilt.fields])
-                self.assertEqual(record["original_embed"], original.to_dict())
-                msg.embeds = [rebuilt]
-                msg.components = [Mock(children=[Mock(custom_id="weather:help:f-1")])]
-                await WeatherBot.backfill_recent_alerts(app)
-                msg.edit.assert_awaited_once()
-        asyncio.run(migrate())
+                for msg in messages:
+                    yield msg
+            channel = Mock(history=history, send=AsyncMock())
+            bot = Mock(state={"alerts": records}, user=Mock(id=9), channel=AsyncMock(return_value=channel))
+            with patch("discord_app.save_state"), patch("discord_app.fetch_event", side_effect=AssertionError):
+                self.assertTrue(await WeatherBot.backfill_recent_alerts(bot, limit=None))
+                for msg in messages:
+                    changes = msg.edit.await_args.kwargs
+                    view = changes["view"]
+                    self.assertEqual([b.label for b in view.children],
+                                     ["Oui, je l'ai prise", "Non, je passe", "Bilan", "Chances et prix max"])
+                    msg.components = [Mock(children=view.children)]
+                    msg.embeds = [changes["embed"]]
+                self.assertEqual(messages[0].embeds[0].to_dict(), old.to_dict())
+                fields = {f.name: f.value for f in messages[1].embeds[0].fields}
+                self.assertIn("76.00 ¢", fields["Estimation du NON"])
+                self.assertIn("non archivées", fields["Cotes Polymarket"])
+                self.assertIn("36.0 ¢", fields["Prix d'achat du NON"])
+                self.assertNotIn("gain théorique", fields["Prix d'achat du NON"])
+                self.assertTrue(await WeatherBot.backfill_recent_alerts(bot))
+                for msg in messages:
+                    msg.edit.assert_awaited_once()
+                channel.send.assert_not_awaited()
+        asyncio.run(run())
 
     def test_forecast_outage_does_not_hide_confirmed_case(self):
         now = datetime(2026, 12, 13, 9, tzinfo=timezone.utc)
