@@ -49,6 +49,10 @@ def alert_summary(state: dict, alert_id: str, user_id: int) -> str:
             lines.append(f"Prix moyen à l’alerte pour 5 USDC : {price:.2f} ¢ par part.")
         else:
             lines.append("Prix à l’alerte non archivé.")
+        if "price_limit" in alert:
+            lines.append(f"À l’envoi : {Decimal(alert['probability']) * 100:.0f} % "
+                         f"({'scénarios météo' if alert['members'] else 'si le relevé reste valable'}), "
+                         f"prix limite {Decimal(alert['price_limit']) * 100:.2f} ¢.")
     lines.append("\n**Toutes les alertes envoyées**")
     for kind, label in (("confirmed", "Relevés"), ("forecast", "Prévisions")):
         alerts = [a for a in state.get("alerts", {}).values() if a.get("message_id") and a["kind"] == kind]
@@ -79,6 +83,9 @@ class AlertView(discord.ui.View):
         stats = discord.ui.Button(label="Bilan", custom_id=f"weather:stats:{alert_id}")
         stats.callback = self.stats
         self.add_item(stats)
+        estimate = discord.ui.Button(label="Chances et prix max", custom_id=f"weather:estimate:{alert_id}")
+        estimate.callback = self.estimate
+        self.add_item(estimate)
         self.app = app
         self.alert_id = alert_id
 
@@ -87,6 +94,9 @@ class AlertView(discord.ui.View):
             await interaction.response.send_message("Cette alerte n'est plus suivie.", ephemeral=True)
             return
         await interaction.response.send_modal(EntryModal(self.app, self.alert_id))
+
+    async def estimate(self, interaction: discord.Interaction):
+        await self.app.show_estimate(interaction, self.alert_id)
 
     async def stats(self, interaction: discord.Interaction):
         summary = alert_summary(self.app.state, self.alert_id, interaction.user.id)
